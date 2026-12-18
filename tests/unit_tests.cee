@@ -1,0 +1,612 @@
+// Tests that need no server: packet framing, length-encoded values, the authentication scrambles and RSA-OAEP
+// against vectors computed with Python's hashlib and `cryptography`, result decoding, parameters, dates and times,
+// server errors and connection URLs.
+
+fn unhex(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        out.push((hexDigit(b[i])! << 4) | hexDigit(b[i + 1])!)!;
+        i += 2;
+    }
+    return out;
+}
+
+fn hexOf(bytes: Slice<u8>) -> String {
+    var out = String.create();
+    for (b in bytes) {
+        out.format($"{b:02x}")!;
+    }
+    return out;
+}
+
+// ── Framing ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn framesShortPackets() -> Result<void, TestFailure> {
+    var out = Vector<u8>.create();
+    let next = appendFrames(mut out, "abc".bytes(), 7)!;
+    Check.equalU64(8, next as u64)?;
+    let expected = [3u8, 0, 0, 7, 'a', 'b', 'c'];
+    Check.equalBytes(expected[..], out.view())?;
+    out.clear();
+    Check.equalU64(1, appendFrames(mut out, [], 0)! as u64)?;
+    let empty = [0u8, 0, 0, 0];
+    Check.equalBytes(empty[..], out.view())?;
+    // The sequence number wraps.
+    out.clear();
+    Check.equalU64(0, appendFrames(mut out, "x".bytes(), 255)! as u64)?;
+    return Ok();
+}
+
+/// A payload of `length` bytes, each its index's low byte.
+fn pattern(length: usize) -> Vector<u8> {
+    var payload = Vector<u8>.create();
+    payload.resize(length, 0)!;
+    for (i in 0..length) {
+        payload[i] = truncate<u8>(i * 7);
+    }
+    return payload;
+}
+
+fn splitsAndJoins(length: usize, frames: u8, lastLength: usize) -> Result<void, TestFailure> {
+    let payload = pattern(length);
+    var out = Vector<u8>.create();
+    let next = appendFrames(mut out, payload.view(), 3)!;
+    Check.equalU64((3 + frames) as u64, next as u64)?;
+    Check.equalU64((length + 4 * (frames as usize)) as u64, out.length as u64)?;
+    // The first frame is full, numbered 3; the last is `lastLength` long.
+    Check.isTrue(out[0] == 0xFF && out[1] == 0xFF && out[2] == 0xFF && out[3] == 3, "first header")?;
+    let last = out.length - lastLength - 4;
+    Check.equalU64(lastLength as u64, (out.view().readLE<u16>(last) as u64) | ((out[last + 2] as u64) << 16))?;
+    Check.equalU64((2 + frames) as u64, out[last + 3] as u64)?;
+    // A reader fed the frames a megabyte at a time gives the payload back whole, as one packet.
+    var reader = PacketReader.create(1024)!;
+    reader.expect(3);
+    var at: usize = 0;
+    var got = false;
+    while (at < out.length) {
+        let n = (out.length - at).min(1 << 20);
+        reader.feed(out[at..at + n])!;
+        at += n;
+        if (reader.next()!) {
+            Check.isTrue(at == out.length, "a packet only once every part is in")?;
+            got = true;
+        }
+    }
+    Check.isTrue(got, "joined")?;
+    Check.equalU64(length as u64, reader.body().length as u64)?;
+    Check.isTrue(reader.body() == payload.view(), "the same bytes")?;
+    Check.isTrue(!reader.next()!, "nothing more")?;
+    return Ok();
+}
+
+@test
+fn splitsLongPackets() -> Result<void, TestFailure> {
+    splitsAndJoins(MAX_FRAME + 10, 2, 10)?;
+    // A multiple of 16 MiB - 1 ends with an empty packet.
+    splitsAndJoins(MAX_FRAME, 2, 0)?;
+    splitsAndJoins(2 * MAX_FRAME + 1, 3, 1)?;
+    return Ok();
+}
+
+@test
+fn readsPacketsInPieces() -> Result<void, TestFailure> {
+    var wire = Vector<u8>.create();
+    let seq = appendFrames(mut wire, "hello".bytes(), 1)!;
+    let _ = appendFrames(mut wire, "world!".bytes(), seq)!;
+    var reader = PacketReader.create(4)!;
+    reader.expect(1);
+    Check.isTrue(!reader.next()!, "nothing yet")?;
+    Check.equalU64(4, reader.wanted() as u64)?;
+    reader.feed(wire[0..6])!;
+    Check.isTrue(!reader.next()!, "half a packet")?;
+    Check.equalU64(9, reader.wanted() as u64)?;
+    reader.feed(wire[6..12])!;
+    Check.isTrue(reader.next()!, "the first")?;
+    Check.isTrue(reader.body() == "hello".bytes(), "hello")?;
+    Check.isTrue(!reader.next()!, "the second is not whole")?;
+    reader.feed(wire[12..])!;
+    Check.isTrue(reader.next()!, "the second")?;
+    Check.isTrue(reader.body() == "world!".bytes(), "world")?;
+    // A packet out of sequence is a protocol error.
+    var wrong = Vector<u8>.create();
+    let _ = appendFrames(mut wrong, "x".bytes(), 5)!;
+    reader.feed(wrong.view())!;
+    match (reader.next()) {
+        Err(MySqlError.Protocol) => {}
+        _ => { return Check.fail("a wrong sequence number was taken"); }
+    }
+    return Ok();
+}
+
+// ── Length-encoded values ────────────────────────────────────────────────────────────────────────────────────
+
+fn lenencRoundTrip(n: u64, width: usize) -> Result<void, TestFailure> {
+    var out = Vector<u8>.create();
+    putLenenc(mut out, n)!;
+    Check.equalU64(width as u64, out.length as u64)?;
+    var at: usize = 0;
+    Check.equalU64(n, readLenenc(out.view(), mut at)!)?;
+    Check.equalU64(width as u64, at as u64)?;
+    return Ok();
+}
+
+@test
+fn lengthEncodedIntegers() -> Result<void, TestFailure> {
+    lenencRoundTrip(0, 1)?;
+    lenencRoundTrip(250, 1)?;
+    lenencRoundTrip(251, 3)?;
+    lenencRoundTrip(0xFFFF, 3)?;
+    lenencRoundTrip(0x10000, 4)?;
+    lenencRoundTrip(0xFFFFFF, 4)?;
+    lenencRoundTrip(0x1000000, 9)?;
+    lenencRoundTrip(0xFFFFFFFFFFFFFFFF, 9)?;
+    var out = Vector<u8>.create();
+    putLenenc(mut out, 0x1234)!;
+    let expected = [0xFCu8, 0x34, 0x12];
+    Check.equalBytes(expected[..], out.view())?;
+    // NULL (0xFB), 0xFF and a cut-off integer are errors.
+    let bad = [[0xFBu8, 0, 0], [0xFFu8, 0, 0], [0xFCu8, 1, 0]];
+    for (i in 0..2) {
+        var at: usize = 0;
+        Check.isTrue(readLenenc(bad[i][0..1], mut at).isErr(), "a bad first byte")?;
+    }
+    var at: usize = 0;
+    Check.isTrue(readLenenc(bad[2][0..2], mut at).isErr(), "a short integer")?;
+    at = 0;
+    Check.isTrue(readLenenc([], mut at).isErr(), "nothing")?;
+    return Ok();
+}
+
+@test
+fn lengthEncodedStrings() -> Result<void, TestFailure> {
+    var out = Vector<u8>.create();
+    putLenencBytes(mut out, "def".bytes())!;
+    putLenencBytes(mut out, [])!;
+    let long = pattern(300);
+    putLenencBytes(mut out, long.view())!;
+    putNulTerminated(mut out, "plugin".bytes())!;
+    var at: usize = 0;
+    let first = readLenencSpan(out.view(), mut at)!;
+    Check.isTrue(out[first.at..first.at + first.length] == "def".bytes(), "def")?;
+    let second = readLenencSpan(out.view(), mut at)!;
+    Check.equalU64(0, second.length as u64)?;
+    let third = readLenencSpan(out.view(), mut at)!;
+    Check.isTrue(out[third.at..third.at + third.length] == long.view(), "300 bytes")?;
+    let fourth = readNulSpan(out.view(), mut at)!;
+    Check.isTrue(out[fourth.at..fourth.at + fourth.length] == "plugin".bytes(), "NUL-terminated")?;
+    Check.equalU64(out.length as u64, at as u64)?;
+    // A length past the end, and a string with no NUL, are errors.
+    let short = [5u8, 'a', 'b'];
+    at = 0;
+    Check.isTrue(readLenencSpan(short[..], mut at).isErr(), "past the end")?;
+    at = 1;
+    Check.isTrue(readNulSpan(short[..], mut at).isErr(), "no NUL")?;
+    return Ok();
+}
+
+// ── Authentication ───────────────────────────────────────────────────────────────────────────────────────────
+
+const NONCE: StringView = "abcdefghijklmnopqrst";
+
+@test
+fn nativePasswordVector() -> Result<void, TestFailure> {
+    // SHA1(pw) XOR SHA1(nonce ‖ SHA1(SHA1(pw))), from Python's hashlib.
+    let scramble = nativePasswordScramble("cee_test_pw".bytes(), NONCE.bytes());
+    Check.equalText("f68276039af9621c638bcf77fa87805a1fdafe67", hexOf(scramble[..]).view())?;
+    // The server's nonce often ends with a NUL, which is not part of it.
+    let withNul = "abcdefghijklmnopqrst\0";
+    Check.isTrue(nonceOf(withNul.bytes()) == NONCE.bytes(), "trailing NUL dropped")?;
+    Check.isTrue(nonceOf(NONCE.bytes()) == NONCE.bytes(), "20 bytes kept")?;
+    return Ok();
+}
+
+@test
+fn cachingSha2Vector() -> Result<void, TestFailure> {
+    // SHA256(pw) XOR SHA256(SHA256(SHA256(pw)) ‖ nonce), from Python's hashlib.
+    let scramble = cachingSha2Scramble("cee_test_pw".bytes(), NONCE.bytes());
+    Check.equalText(
+        "30c31edc1e52cf08396dcdc283bf106b66776423f77e328130cd326bb5446116",
+        hexOf(scramble[..]).view(),
+    )?;
+    var obfuscated = Vector<u8>.create();
+    obfuscatedPassword("cee_test_pw".bytes(), NONCE.bytes(), mut obfuscated)!;
+    Check.equalText("0207063b1103141c361a1c6c", hexOf(obfuscated.view()).view())?;
+    return Ok();
+}
+
+const MODULUS: StringView = "dfb2299300cb2f98011d3a123aa2d186be40005c8849b640205b8417600f77f3d87b3a93cbc4e750934546bdfec06c1b212634ab8e70df623eb24b48053ea96c57c751f241184fbabbab3a3c6861a678eba09b89b639661bac6924b363d6e0448053f61aa5088133c4af183236fc10caacb5dfc4711d987115bee3d2872c1752ee3d190f628b5a870db0616511f6f0c54305ea2dca3ea41909f02616d94462a6b9ee6a7d68b78f556227e0652e65e2ef2966c8aaf7d824b18387c5132b08a5846f5acdbc2628a403661c92b367e324b5e438d132a2edd915c119709e9705b626f1e5340da29ca5d38cd5186d159e1125afd00870a99bf4414408d6b52d1d44e5";
+
+const PRIVATE_EXPONENT: StringView = "5e06fa11b80e3041c10a237c41186a612c7c238ac1a0d6522b27bca4c4b48bd3bc45c41016e17be7b317b60e2bd47f3c8219189f9a1e98cf27927331613eff2132de6df419e799afe0adaf2b7026c7be6130dfe02970041b12c41970ac41488092be781ea80b249ff9872df1018abf9629b5c34ac3cf50620c657246ee999a6d70cd1fc0518239f43e29ae9de10add8cab32d29789d9b11c83ab111e9fed51e832ed5bc22ff9431d7d08e4fcd4151a02abee1b275c77a46825403ef3c2add24024ac91e887451945f8eb7abb4e4e74688fa49d41a3a10c4e5fa78d38d3e156d73fd5cad087b41f570f1441f7b9d95365bace534b20759499df7915dee74e010b";
+
+const CIPHER: StringView = "8deec96425d9fe6ab8e826adc664728bc253104c414ca10cff6850e939863c5b028a886b1fbad4dc6704f21f0687615eae38780a21266203379ba0105ab283e93c59b12e76635a547be1a5953071f2f9847c7198eab4fc30f835729fb2db1070ee7b40d75d47d95ec638b614a481bada3b3e2cf744c2328319c65dd391c0b8064e91d13101f99eeb4f6cc609d5bce3f0bdcba9ab94e76e6384ea69ad30ec20289fbe1fee98edf3a63e4598e4b5609124f1cc6bd51c4800fbe09ca85f2c8ae44e34f8856accc98d20482f06f4712aa1bbf33d567df6bed15b341c61521e6bac8906b4196a48e9b25ea7b1b6c7485caa533adbf8feb51f9ee6c8ce8f8b7e4fed37";
+
+/// The test key's public half, as MySQL's `caching_sha2_password_public_key` file holds one (SubjectPublicKeyInfo).
+const SPKI_PEM: StringView = """
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA37IpkwDLL5gBHToSOqLR
+    hr5AAFyISbZAIFuEF2APd/PYezqTy8TnUJNFRr3+wGwbISY0q45w32I+sktIBT6p
+    bFfHUfJBGE+6u6s6PGhhpnjroJuJtjlmG6xpJLNj1uBEgFP2GqUIgTPErxgyNvwQ
+    yqy138RxHZhxFb7j0ocsF1LuPRkPYotahw2wYWUR9vDFQwXqLco+pBkJ8CYW2URi
+    prnuan1ot49VYifgZS5l4u8pZsiq99gksYOHxRMrCKWEb1rNvCYopANmHJKzZ+Mk
+    teQ40TKi7dkVwRlwnpcFtibx5TQNopyl04zVGG0VnhElr9AIcKmb9EFECNa1LR1E
+    5QIDAQAB
+    -----END PUBLIC KEY-----
+    """;
+
+/// The same key in PKCS#1's form.
+const PKCS1_PEM: StringView = """
+    -----BEGIN RSA PUBLIC KEY-----
+    MIIBCgKCAQEA37IpkwDLL5gBHToSOqLRhr5AAFyISbZAIFuEF2APd/PYezqTy8Tn
+    UJNFRr3+wGwbISY0q45w32I+sktIBT6pbFfHUfJBGE+6u6s6PGhhpnjroJuJtjlm
+    G6xpJLNj1uBEgFP2GqUIgTPErxgyNvwQyqy138RxHZhxFb7j0ocsF1LuPRkPYota
+    hw2wYWUR9vDFQwXqLco+pBkJ8CYW2URiprnuan1ot49VYifgZS5l4u8pZsiq99gk
+    sYOHxRMrCKWEb1rNvCYopANmHJKzZ+MkteQ40TKi7dkVwRlwnpcFtibx5TQNopyl
+    04zVGG0VnhElr9AIcKmb9EFECNa1LR1E5QIDAQAB
+    -----END RSA PUBLIC KEY-----
+    """;
+
+fn seed() -> [u8; 20] {
+    var s = [0u8; 20];
+    for (i in 0..20) {
+        s[i] = truncate<u8>(i + 1);
+    }
+    return s;
+}
+
+@test
+fn readsPublicKeys() -> Result<void, TestFailure> {
+    let modulus = unhex(MODULUS);
+    let fromSpki = RsaKey.fromPem(SPKI_PEM.bytes())!;
+    let fromPkcs1 = RsaKey.fromPem(PKCS1_PEM.bytes())!;
+    let fromParts = RsaKey.fromComponents(modulus.view(), [1u8, 0, 1][..])!;
+    for (key in [fromSpki, fromPkcs1, fromParts]) {
+        match (key) {
+            Some(k) => { Check.equalU64(256, k.length as u64)?; }
+            null => { return Check.fail("the key was not read"); }
+        }
+    }
+    // Not a key: garbage, an even modulus, a 512-bit one.
+    Check.isTrue(RsaKey.fromPem("-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n".bytes())!.isNull(), "garbage")?;
+    Check.isTrue(RsaKey.fromPem("no pem here".bytes())!.isNull(), "no PEM")?;
+    var even = unhex(MODULUS);
+    even[255] = 0xE4;
+    Check.isTrue(RsaKey.fromComponents(even.view(), [3u8][..])!.isNull(), "even modulus")?;
+    Check.isTrue(RsaKey.fromComponents(modulus[0..64], [3u8][..])!.isNull(), "512 bits")?;
+    return Ok();
+}
+
+@test
+fn encryptsWithOaep() -> Result<void, TestFailure> {
+    let key = RsaKey.fromPem(SPKI_PEM.bytes())! ?? { return Check.fail("key"); };
+    var message = Vector<u8>.create();
+    obfuscatedPassword("cee_test_pw".bytes(), NONCE.bytes(), mut message)!;
+    let s = seed();
+    var cipher = Vector<u8>.create();
+    Check.isTrue(key.encryptOaep(message.view(), s[..], mut cipher)!, "encrypted")?;
+    // RSAES-OAEP with SHA-1 and MGF1-SHA-1 and this seed, from Python; `cryptography` decrypts it to the message.
+    Check.equalText(CIPHER, hexOf(cipher.view()).view())?;
+    // Decrypting with the private exponent gives back the encoded message: 0, the masked seed, the masked block.
+    let d = unhex(PRIVATE_EXPONENT);
+    var em = Vector<u8>.create();
+    em.resize(256, 0)!;
+    Check.isTrue(key.power(cipher.view(), d.view(), mut em.viewMut())!, "decrypted")?;
+    Check.equalU64(0, em[0] as u64)?;
+    var seedBack = Vector<u8>.create();
+    seedBack.extend(em[1..21])!;
+    mgf1Xor(em[21..], mut seedBack.viewMut());
+    Check.isTrue(seedBack.view() == s[..], "the seed")?;
+    var block = Vector<u8>.create();
+    block.extend(em[21..])!;
+    mgf1Xor(seedBack.view(), mut block.viewMut());
+    let label = Sha1.of([]);
+    Check.isTrue(block[0..20] == label[..], "the label's hash")?;
+    Check.isTrue(block[block.length - message.length..] == message.view(), "the message")?;
+    Check.equalU64(1, block[block.length - message.length - 1] as u64)?;
+    // A message too long for the key is refused.
+    var long = Vector<u8>.create();
+    long.resize(256 - 41, 7)!;
+    Check.isTrue(!key.encryptOaep(long.view(), s[..], mut cipher)!, "too long")?;
+    return Ok();
+}
+
+@test
+fn decodesBase64() -> Result<void, TestFailure> {
+    var out = Vector<u8>.create();
+    Check.isTrue(base64Decode("aGVsbG8gd29ybGQ=".bytes(), mut out)!, "padded")?;
+    Check.isTrue(out.view() == "hello world".bytes(), "hello world")?;
+    out.clear();
+    Check.isTrue(base64Decode("Zm9v\nYmFy\n".bytes(), mut out)!, "lines")?;
+    Check.isTrue(out.view() == "foobar".bytes(), "foobar")?;
+    out.clear();
+    Check.isTrue(!base64Decode("Zm9v!".bytes(), mut out)!, "a bad character")?;
+    return Ok();
+}
+
+// ── Results ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+/// A column definition (ColumnDefinition41) as a server sends one.
+fn columnDef(name: StringView, kind: u8, flags: u16, charset: u16, decimals: u8) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    putLenencBytes(mut out, "def".bytes())!;
+    putLenencBytes(mut out, "ceetest".bytes())!;
+    putLenencBytes(mut out, "t".bytes())!;
+    putLenencBytes(mut out, "t".bytes())!;
+    putLenencBytes(mut out, name.bytes())!;
+    putLenencBytes(mut out, name.bytes())!;
+    out.push(0x0C)!;
+    out.pushLE(charset)!;
+    out.pushLE(255u32)!;
+    out.push(kind)!;
+    out.pushLE(flags)!;
+    out.push(decimals)!;
+    out.pushLE(0u16)!;
+    return out;
+}
+
+@test
+fn decodesTextRows() -> Result<void, TestFailure> {
+    var rows = MySqlRows.create();
+    rows.addColumn(columnDef("id", TYPE_LONGLONG, FLAG_UNSIGNED | FLAG_NOT_NULL, CHARSET_BINARY, 0).view())!;
+    rows.addColumn(columnDef("Name", TYPE_VAR_STRING, 0, 45, 0).view())!;
+    rows.addColumn(columnDef("price", TYPE_NEWDECIMAL, 0, CHARSET_BINARY, 2).view())!;
+    rows.addColumn(columnDef("at", TYPE_DATETIME, 0, CHARSET_BINARY, 0).view())!;
+    var row = Vector<u8>.create();
+    putLenencBytes(mut row, "18446744073709551615".bytes())!;
+    putLenencBytes(mut row, "Zoë".bytes())!;
+    putLenencBytes(mut row, "-12.50".bytes())!;
+    row.push(0xFB)!;
+    rows.addTextRow(row.view())!;
+    Check.equalU64(1, rows.rowCount() as u64)?;
+    Check.equalU64(4, rows.columnCount() as u64)?;
+    Check.isTrue(rows.columnName(1) == "Name", "column name")?;
+    Check.isTrue(rows.columnTable(1) == "t", "table name")?;
+    Check.isTrue(rows.isUnsigned(0), "unsigned")?;
+    Check.equalU64(0xFFFFFFFFFFFFFFFF, rows.uint64(0, 0)!)?;
+    Check.isTrue(rows.int64(0, 0).isNull(), "too big for i64")?;
+    Check.isTrue(rows.textNamed(0, "name")! == "Zoë", "by name, any case")?;
+    Check.isTrue(rows.decimalNamed(0, "price")! == "-12.50", "decimal text")?;
+    Check.isTrue(rows.float64(0, 2)! == -12.5, "decimal as f64")?;
+    Check.isTrue(rows.isNull(0, 3), "NULL")?;
+    Check.isTrue(rows.dateTime(0, 3).isNull(), "NULL date")?;
+    Check.isTrue(rows.columnIndex("missing").isNull(), "no such column")?;
+    // A row with too many values, or too few, is a protocol error.
+    row.push(0xFB)!;
+    Check.isTrue(rows.addTextRow(row.view()).isErr(), "an extra value")?;
+    Check.isTrue(rows.addTextRow([0xFBu8][..]).isErr(), "too few values")?;
+    return Ok();
+}
+
+@test
+fn decodesBinaryRows() -> Result<void, TestFailure> {
+    var rows = MySqlRows.create();
+    rows.setBinary(true);
+    let kinds = [
+        TYPE_TINY, TYPE_SHORT, TYPE_LONG, TYPE_LONGLONG, TYPE_LONGLONG, TYPE_FLOAT, TYPE_DOUBLE, TYPE_NEWDECIMAL,
+        TYPE_VAR_STRING, TYPE_BLOB, TYPE_DATE, TYPE_DATETIME, TYPE_TIME, TYPE_NULL, TYPE_JSON, TYPE_BIT,
+    ];
+    let names = ["tiny", "small", "int", "big", "ubig", "f", "d", "dec", "s", "b", "day", "at", "t", "n", "j", "bits"];
+    for (i in 0..kinds.length) {
+        let flags: u16 = if (i == 4) FLAG_UNSIGNED else 0;
+        let charset: u16 = if (kinds[i] == TYPE_VAR_STRING || kinds[i] == TYPE_JSON) 45 else CHARSET_BINARY;
+        rows.addColumn(columnDef(names[i], kinds[i], flags, charset, 0).view())!;
+    }
+    // 16 columns: a bitmap of (16 + 2 + 7) / 8 = 3 bytes; column 13 (bit 15) is NULL.
+    var row = Vector<u8>.create();
+    row.push(0)!;
+    row.push(0)!;
+    row.push(0x80)!;
+    row.push(0)!;
+    row.push(0xFE)!; // -2
+    row.pushLE(-300i16)!;
+    row.pushLE(-70000i32)!;
+    row.pushLE(-9000000000i64)!;
+    row.pushLE(0xFFFFFFFFFFFFFFFFu64)!;
+    row.pushLE((1.25f32).bits())!;
+    row.pushLE((-0.5f64).bits())!;
+    putLenencBytes(mut row, "123456789012345678901234567890.12".bytes())!;
+    putLenencBytes(mut row, "text".bytes())!;
+    putLenencBytes(mut row, [0u8, 255, 1][..])!;
+    putBinaryDateTime(mut row, MySqlDateTime.date(2024, 2, 29))!;
+    putBinaryDateTime(mut row, MySqlDateTime.create(1999, 12, 31, 23, 59, 58, 123456))!;
+    var time = MySqlTime.create(12, 34, 56, 500000);
+    time.negative = true;
+    time.days = 2;
+    putBinaryTime(mut row, time)!;
+    putLenencBytes(mut row, "{\"a\": 1}".bytes())!;
+    putLenencBytes(mut row, [0x01u8, 0x02][..])!;
+    rows.addBinaryRow(row.view())!;
+    Check.equalI64(-2, rows.int64(0, 0)!)?;
+    Check.equalI64(-300, rows.int64Named(0, "small")!)?;
+    Check.equalI64(-70000, rows.int32(0, 2)! as i64)?;
+    Check.equalI64(-9000000000, rows.int64(0, 3)!)?;
+    Check.isTrue(rows.int32(0, 3).isNull(), "too big for i32")?;
+    Check.equalU64(0xFFFFFFFFFFFFFFFF, rows.uint64(0, 4)!)?;
+    Check.isTrue(rows.uint64(0, 0).isNull(), "negative as u64")?;
+    Check.isTrue(rows.float64(0, 5)! == 1.25, "float")?;
+    Check.isTrue(rows.float64(0, 6)! == -0.5, "double")?;
+    Check.isTrue(rows.decimal(0, 7)! == "123456789012345678901234567890.12", "decimal exact")?;
+    Check.isTrue(rows.text(0, 8)! == "text", "string")?;
+    Check.isTrue(rows.text(0, 3).isNull(), "a binary number has no text")?;
+    let blob = [0u8, 255, 1];
+    Check.equalBytes(blob[..], rows.bytes(0, 9)!)?;
+    let day = rows.dateTime(0, 10)!;
+    Check.isTrue(day.year == 2024 && day.month == 2 && day.day == 29 && day.isDateOnly(), "date")?;
+    let at = rows.dateTimeNamed(0, "at")!;
+    Check.isTrue(at.second == 58 && at.microsecond == 123456, "datetime")?;
+    let t = rows.time(0, 12)!;
+    Check.equalI64(0 - ((2 * 86400 + 12 * 3600 + 34 * 60 + 56) * 1000000 + 500000), t.totalMicros())?;
+    Check.isTrue(rows.isNull(0, 13), "NULL by the bitmap")?;
+    Check.isTrue(rows.json(0, 14)! == "{\"a\": 1}", "json")?;
+    Check.equalU64(0x0102, rows.uint64(0, 15)!)?;
+    Check.isTrue(rows.bool(0, 0)!, "bool")?;
+    // Every value as text.
+    let expected = [
+        "-2", "-300", "-70000", "-9000000000", "18446744073709551615", "1.25", "-0.5",
+        "123456789012345678901234567890.12", "text", "", "2024-02-29", "1999-12-31 23:59:58.123456",
+        "-60:34:56.500000", "", "{\"a\": 1}", "",
+    ];
+    for (c in 0..16) {
+        var out = String.create();
+        let present = rows.appendText(0, c, mut out)!;
+        Check.isTrue(present == (c != 13), "NULL has no text")?;
+        if (c != 9 && c != 15) {
+            Check.equalText(expected[c], out.view())?;
+        }
+    }
+    // A cut-off row is a protocol error.
+    Check.isTrue(rows.addBinaryRow(row[0..row.length - 1]).isErr(), "short row")?;
+    Check.isTrue(rows.addBinaryRow([1u8, 0, 0, 0][..]).isErr(), "bad header")?;
+    return Ok();
+}
+
+@test
+fn readsServerErrors() -> Result<void, TestFailure> {
+    var body = Vector<u8>.create();
+    body.push(0xFF)!;
+    body.pushLE(1062u16)!;
+    body.extend("#23000Duplicate entry '1' for key 'PRIMARY'".bytes())!;
+    let e = readServerError(body.view())!;
+    Check.equalU64(1062, e.code() as u64)?;
+    Check.isTrue(e.sqlState() == "23000", "state")?;
+    Check.isTrue(e.message() == "Duplicate entry '1' for key 'PRIMARY'", "message")?;
+    Check.isTrue(e.isDuplicateKey() && !e.isLockFailure(), "duplicate")?;
+    let wrapped = MySqlError.Server(e);
+    var out = String.create();
+    MySqlErrors.write(wrapped, mut out)!;
+    Check.equalText("ERROR 1062 (23000): Duplicate entry '1' for key 'PRIMARY'", out.view())?;
+    Check.equalU64(1062, MySqlErrors.code(wrapped) as u64)?;
+    // Before the handshake there is no state: HY000. A message that is not UTF-8 keeps its ASCII.
+    body.clear();
+    body.push(0xFF)!;
+    body.pushLE(1040u16)!;
+    body.extend("Too many".bytes())!;
+    body.push(0xFF)!;
+    let early = readServerError(body.view())!;
+    Check.isTrue(early.sqlState() == "HY000", "no state")?;
+    Check.isTrue(early.message() == "Too many?", "lossy")?;
+    Check.isTrue(readServerError([0x00u8, 1, 2][..]).isErr(), "not an ERR packet")?;
+    Check.equalU64(0, MySqlErrors.code(MySqlError.Closed) as u64)?;
+    return Ok();
+}
+
+// ── Parameters ───────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn encodesParameters() -> Result<void, TestFailure> {
+    var params = MySqlParams.create();
+    params.int64(-1)!;
+    params.sqlNull()!;
+    params.uint64(5)!;
+    params.text("hé")!;
+    params.bytes([1u8, 2][..])!;
+    params.decimal("1.50")!;
+    params.date(MySqlDateTime.date(2024, 1, 2))!;
+    params.time(MySqlTime.create(1, 2, 3, 0))!;
+    params.bool(true)!;
+    Check.equalU64(9, params.count() as u64)?;
+    var out = Vector<u8>.create();
+    params.encode(mut out)!;
+    var expected = Vector<u8>.create();
+    expected.push(0x02)!; // the NULL bitmap: the second value
+    expected.push(0x00)!;
+    expected.push(1)!; // types follow
+    let types = [
+        TYPE_LONGLONG, 0, TYPE_NULL, 0, TYPE_LONGLONG, 0x80, TYPE_VAR_STRING, 0, TYPE_BLOB, 0, TYPE_NEWDECIMAL, 0,
+        TYPE_DATE, 0, TYPE_TIME, 0, TYPE_TINY, 0,
+    ];
+    expected.extend(types[..])!;
+    expected.pushLE(-1i64)!;
+    expected.pushLE(5u64)!;
+    putLenencBytes(mut expected, "hé".bytes())!;
+    putLenencBytes(mut expected, [1u8, 2][..])!;
+    putLenencBytes(mut expected, "1.50".bytes())!;
+    let date = [4u8, 0xE8, 0x07, 1, 2];
+    expected.extend(date[..])!;
+    let time = [8u8, 0, 0, 0, 0, 0, 1, 2, 3];
+    expected.extend(time[..])!;
+    expected.push(1)!;
+    Check.equalBytes(expected.view(), out.view())?;
+    // A decimal must look like one.
+    Check.isTrue(params.decimal("1e5").isErr(), "not a decimal")?;
+    params.clear();
+    Check.equalU64(0, params.count() as u64)?;
+    return Ok();
+}
+
+// ── Dates and times ──────────────────────────────────────────────────────────────────────────────────────────
+
+fn written(v: MySqlDateTime) -> String {
+    var out = String.create();
+    v.write(mut out)!;
+    return out;
+}
+
+@test
+fn datesAndTimes() -> Result<void, TestFailure> {
+    let parsed = MySqlDateTime.parse("2024-02-29 13:14:15.25".bytes())!;
+    Check.isTrue(parsed.hour == 13 && parsed.microsecond == 250000, "parse")?;
+    Check.equalText("2024-02-29 13:14:15.250000", written(parsed).view())?;
+    let day = MySqlDateTime.parse("2024-02-29".bytes())!;
+    Check.isTrue(day.isDateOnly(), "a date")?;
+    Check.isTrue(MySqlDateTime.parse("2024-2-29".bytes()).isNull(), "bad date")?;
+    // Unix time: 2000-03-01 is 951868800 s; before 1970 too.
+    let micros: i64 = 951868800 * 1000000 + 5;
+    let v = MySqlDateTime.fromUnixMicros(micros)!;
+    Check.equalText("2000-03-01 00:00:00.000005", written(v).view())?;
+    Check.equalI64(micros, v.toUnixMicros())?;
+    let old = MySqlDateTime.fromUnixMicros(-1)!;
+    Check.equalText("1969-12-31 23:59:59.999999", written(old).view())?;
+    Check.equalI64(-1, old.toUnixMicros())?;
+    Check.isTrue(MySqlDateTime.fromUnixMicros(300000000000000000).isNull(), "past 9999")?;
+    let t = MySqlTime.parse("-838:59:59.000001".bytes())!;
+    Check.isTrue(t.negative && t.days == 34 && t.hours == 22, "TIME's range")?;
+    var out = String.create();
+    t.write(mut out)!;
+    Check.equalText("-838:59:59.000001", out.view())?;
+    Check.equalI64(t.totalMicros(), MySqlTime.fromMicros(t.totalMicros()).totalMicros())?;
+    Check.isTrue(MySqlTime.parse("12:3:00".bytes()).isNull(), "bad time")?;
+    return Ok();
+}
+
+// ── Configuration ────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn parsesUrls() -> Result<void, TestFailure> {
+    let config = MySqlConfig.parse(
+        "mysql://app%40x:p%3Ass%2Fw@db.example.org:3307/shop_db?ssl-mode=DISABLED&connect_timeout=5&program_name=laravel",
+    )!;
+    Check.isTrue(config.user() == "app@x", "user")?;
+    Check.isTrue(config.password() == "p:ss/w", "password")?;
+    Check.isTrue(config.host() == "db.example.org", "host")?;
+    Check.equalU64(3307, config.port() as u64)?;
+    Check.isTrue(config.database() == "shop_db", "database")?;
+    Check.isTrue(config.appName() == "laravel", "program name")?;
+    Check.equalU64(5000, config.timeout())?;
+    Check.isTrue(config.mode() == SslMode.Disable, "ssl-mode")?;
+    let bare = MySqlConfig.parse("mariadb://root@[::1]?sslMode=disable&statement-cache=0&multiStatements=false")!;
+    Check.isTrue(bare.host() == "::1", "IPv6")?;
+    Check.equalU64(3306, bare.port() as u64)?;
+    Check.isTrue(bare.database() == "", "no database")?;
+    Check.equalU64(0, bare.statements() as u64)?;
+    Check.isTrue(!bare.allowsMultiStatements(), "multi statements off")?;
+    let local = MySqlConfig.parse("mysql://u:@/d?sslmode=disable&get-server-public-key=true&found_rows=1")!;
+    Check.isTrue(local.host() == "localhost", "default host")?;
+    Check.isTrue(local.password() == "", "empty password")?;
+    Check.isTrue(local.mayFetchPublicKey() && local.countsFoundRows(), "flags")?;
+    let bad = [
+        "postgres://u@h/d", "mysql://h/d", "mysql://u@h:70000/d", "mysql://u@h/d?sslmode=sometimes",
+        "mysql://u@h/d?charset=latin1", "mysql://u@h/d?collation=x;drop", "mysql://u@[::1/d", "mysql://u@h/d?flag",
+        "mysql://u%zz@h/d",
+    ];
+    for (url in bad) {
+        match (MySqlConfig.parse(url)) {
+            Ok(_) => { return Check.fail(url); }
+            Err(MySqlError.Config) => {}
+            Err(_) => { return Check.fail("not a configuration error"); }
+        }
+    }
+    return Ok();
+}

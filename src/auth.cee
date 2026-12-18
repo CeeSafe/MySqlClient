@@ -1,0 +1,382 @@
+// The authentication plugins' arithmetic: the scrambles of `mysql_native_password` and `caching_sha2_password`, and
+// the RSA-OAEP encryption that `caching_sha2_password` and `sha256_password` use to send a password over a connection
+// without TLS. Nothing here does I/O; `MySqlConnection` drives the exchange.
+
+/// The nonce from the server: 20 bytes, the same for every plugin.
+const SCRAMBLE_LENGTH: usize = 20;
+
+/// The largest RSA modulus taken from a server: 8192 bits (128 limbs, std's Montgomery limit).
+const RSA_MAX_BYTES: usize = 1024;
+/// The smallest: 1024 bits. MySQL makes 2048-bit keys; smaller ones are refused as too weak to protect a password.
+const RSA_MIN_BYTES: usize = 128;
+
+/// `mysql_native_password`: SHA1(password) XOR SHA1(nonce ‖ SHA1(SHA1(password))). An empty password answers with
+/// no bytes, which the caller sends instead of this.
+fn nativePasswordScramble(password: Slice<u8>, nonce: Slice<u8>) -> [u8; 20] {
+    let stage1 = Sha1.of(password);
+    let stage2 = Sha1.of(stage1[..]);
+    var outer = Sha1.create();
+    outer.update(nonce);
+    outer.update(stage2[..]);
+    let mask = outer.finish();
+    var out = [0u8; 20];
+    for (i in 0..20) {
+        out[i] = stage1[i] ^ mask[i];
+    }
+    return out;
+}
+
+/// `caching_sha2_password`'s fast answer: SHA256(password) XOR SHA256(SHA256(SHA256(password)) ‖ nonce). An empty
+/// password answers with no bytes.
+fn cachingSha2Scramble(password: Slice<u8>, nonce: Slice<u8>) -> [u8; 32] {
+    let stage1 = Sha256.of(password);
+    let stage2 = Sha256.of(stage1[..]);
+    var outer = Sha256.create();
+    outer.update(stage2[..]);
+    outer.update(nonce);
+    let mask = outer.finish();
+    var out = [0u8; 32];
+    for (i in 0..32) {
+        out[i] = stage1[i] ^ mask[i];
+    }
+    return out;
+}
+
+/// What RSA encrypts for `caching_sha2_password` and `sha256_password`: the password and a NUL, XORed with the
+/// nonce repeated.
+fn obfuscatedPassword(password: Slice<u8>, nonce: Slice<u8>, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+    out.clear();
+    out.extend(password)?;
+    out.pushLE(0u8)?;
+    if (nonce.length > 0) {
+        let w = out.viewMut();
+        for (i in 0..w.length) {
+            w[i] = w[i] ^ nonce[i % nonce.length];
+        }
+    }
+    return Ok();
+}
+
+/// The nonce in a handshake's or an auth switch's plugin data: its first 20 bytes, without the NUL servers add.
+fn nonceOf(data: Slice<u8>) -> Slice<u8> {
+    if (data.length > SCRAMBLE_LENGTH) {
+        return data[0..SCRAMBLE_LENGTH];
+    }
+    if (data.length > 0 && data[data.length - 1] == 0) {
+        return data[0..data.length - 1];
+    }
+    return data;
+}
+
+// ---- RSA (RFC 8017) ----
+
+/// An RSA public key: the modulus as 64-bit limbs, least significant first, and the exponent's bytes.
+@noncopy
+struct RsaKey {
+    modulus: Vector<u64>;
+    /// The modulus's length in bytes, k: the length of every ciphertext.
+    length: usize;
+    /// −n⁻¹ mod 2^64, for std's Montgomery multiplication.
+    factor: u64;
+    /// R² mod n, with R = 2^(64·limbs).
+    r2: Vector<u64>;
+    exponent: Vector<u8>;
+
+    /// The key of a big-endian modulus and exponent, leading zeros allowed. Null for an even modulus, one outside
+    /// 1024 to 8192 bits, or an exponent that is zero or longer than the modulus.
+    fn fromComponents(modulus: Slice<u8>, exponent: Slice<u8>) -> Result<RsaKey?, AllocError> {
+        let n = withoutLeadingZeros(modulus);
+        let e = withoutLeadingZeros(exponent);
+        if (n.length < RSA_MIN_BYTES || n.length > RSA_MAX_BYTES || e.length == 0 || e.length > n.length) {
+            return Ok(null);
+        }
+        if (n[n.length - 1] & 1 == 0) {
+            return Ok(null);
+        }
+        let limbs = (n.length + 7) / 8;
+        var m = Vector<u64>.create();
+        m.resize(limbs, 0)?;
+        limbsFromBytes(n, mut m.viewMut());
+        let factor = Montgomery.factor(m[0]);
+        // R² mod n by doubling 1 2·64·limbs times, each step below n.
+        var r2 = Vector<u64>.create();
+        r2.resize(limbs, 0)?;
+        r2[0] = 1;
+        for (step in 0..128 * limbs) {
+            doubleMod(mut r2.viewMut(), m.view());
+        }
+        var exp = Vector<u8>.create();
+        exp.extend(e)?;
+        return Ok(Some(RsaKey { modulus: m, length: n.length, factor: factor, r2: r2, exponent: exp }));
+    }
+
+    /// The key in PEM: a SubjectPublicKeyInfo (`BEGIN PUBLIC KEY`, what MySQL sends) or a PKCS #1 RSAPublicKey
+    /// (`BEGIN RSA PUBLIC KEY`). Null for anything else.
+    fn fromPem(pem: Slice<u8>) -> Result<RsaKey?, AllocError> {
+        var der = Vector<u8>.create();
+        if (!pemBody(pem, mut der)?) {
+            return Ok(null);
+        }
+        let body = der.view();
+        var at: usize = 0;
+        var outer = derItem(body, mut at, 0x30) ?? { return Ok(null); };
+        // A SubjectPublicKeyInfo starts with an AlgorithmIdentifier; a bare RSAPublicKey with the modulus.
+        var inner: usize = outer.at;
+        if (inner < body.length && body[inner] == 0x30) {
+            let algorithm = derItem(body, mut inner, 0x30) ?? { return Ok(null); };
+            var oidAt = algorithm.at;
+            let oid = derItem(body, mut oidAt, 0x06) ?? { return Ok(null); };
+            let rsaEncryption = [0x2Au8, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01, 0x01];
+            if (body[oid.at..oid.at + oid.length] != rsaEncryption[..]) {
+                return Ok(null);
+            }
+            let bits = derItem(body, mut inner, 0x03) ?? { return Ok(null); };
+            if (bits.length < 1 || body[bits.at] != 0) {
+                return Ok(null);
+            }
+            var keyAt = bits.at + 1;
+            outer = derItem(body, mut keyAt, 0x30) ?? { return Ok(null); };
+            inner = outer.at;
+        }
+        let n = derItem(body, mut inner, 0x02) ?? { return Ok(null); };
+        let e = derItem(body, mut inner, 0x02) ?? { return Ok(null); };
+        return RsaKey.fromComponents(body[n.at..n.at + n.length], body[e.at..e.at + e.length]);
+    }
+
+    /// x^exponent mod n for `x`, `length` big-endian bytes below n, into `out` (`length` bytes). False when `x` is
+    /// another length or not below n.
+    fn power(borrow this, x: Slice<u8>, exponent: Slice<u8>, out: SliceMut<u8>) -> Result<bool, AllocError> {
+        if (x.length != this.length || out.length != this.length) {
+            return Ok(false);
+        }
+        let limbs = this.modulus.length;
+        let m = this.modulus.view();
+        var base = Vector<u64>.create();
+        base.resize(limbs, 0)?;
+        limbsFromBytes(x, mut base.viewMut());
+        if (!lessThan(base.view(), m)) {
+            return Ok(false);
+        }
+        var one = Vector<u64>.create();
+        one.resize(limbs, 0)?;
+        one[0] = 1;
+        var mont = Vector<u64>.create();
+        mont.resize(limbs, 0)?;
+        Montgomery.multiply(mut mont.viewMut(), base.view(), this.r2.view(), m, this.factor);
+        var acc = Vector<u64>.create();
+        acc.resize(limbs, 0)?;
+        Montgomery.multiply(mut acc.viewMut(), one.view(), this.r2.view(), m, this.factor); // 1 in Montgomery form
+        var scratch = Vector<u64>.create();
+        scratch.resize(limbs, 0)?;
+        for (byte in exponent) {
+            var bit: u32 = 8;
+            while (bit > 0) {
+                bit -= 1;
+                Montgomery.square(mut scratch.viewMut(), acc.view(), m, this.factor);
+                if ((byte >> bit) & 1 == 1) {
+                    Montgomery.multiply(mut acc.viewMut(), scratch.view(), mont.view(), m, this.factor);
+                } else {
+                    acc.viewMut().copyFrom(scratch.view());
+                }
+            }
+        }
+        Montgomery.multiply(mut scratch.viewMut(), acc.view(), one.view(), m, this.factor);
+        for (i in 0..this.length) {
+            out[this.length - 1 - i] = truncate<u8>(scratch[i / 8] >> (8 * (i % 8)) as u64);
+        }
+        return Ok(true);
+    }
+
+    /// RSAES-OAEP-ENCRYPT (§7.1.1) with SHA-1 and MGF1-SHA-1 and no label, as OpenSSL's RSA_PKCS1_OAEP_PADDING
+    /// and so the server: the ciphertext of `message` into `out`, `length` bytes, with `seed` (20 bytes) as the
+    /// random seed. False when the message is longer than k - 42 bytes.
+    fn encryptOaep(
+        borrow this,
+        message: Slice<u8>,
+        seed: Slice<u8>,
+        out: borrow mut Vector<u8>,
+    ) -> Result<bool, AllocError> {
+        let k = this.length;
+        if (seed.length != 20 || message.length + 42 > k) {
+            return Ok(false);
+        }
+        var em = Vector<u8>.create();
+        em.resize(k, 0)?;
+        let label = Sha1.of([]);
+        {
+            let w = em.viewMut();
+            // DB = lHash ‖ PS (zeros) ‖ 0x01 ‖ M, at em[21..k]; the seed at em[1..21].
+            w[21..41].copyFrom(label[..]);
+            w[k - message.length - 1] = 0x01;
+            w[k - message.length..].copyFrom(message);
+            w[1..21].copyFrom(seed);
+            mgf1Xor(seed, mut w[21..]);
+        }
+        {
+            var masked = Vector<u8>.create();
+            masked.extend(em[21..])?;
+            mgf1Xor(masked.view(), mut em.viewMut()[1..21]);
+        }
+        out.clear();
+        out.resize(k, 0)?;
+        if (!this.power(em.view(), this.exponent.view(), mut out.viewMut())?) {
+            return Ok(false);
+        }
+        return Ok(true);
+    }
+}
+
+/// XORs `out` with MGF1-SHA-1 of `seed` (RFC 8017 §B.2.1), as long as `out`.
+fn mgf1Xor(seed: Slice<u8>, out: SliceMut<u8>) {
+    var counter: u32 = 0;
+    var at: usize = 0;
+    while (at < out.length) {
+        var hash = Sha1.create();
+        hash.update(seed);
+        var c = [0u8; 4];
+        c[..].writeBE(0, counter);
+        hash.update(c[..]);
+        let block = hash.finish();
+        let n = (out.length - at).min(20);
+        for (i in 0..n) {
+            out[at + i] = out[at + i] ^ block[i];
+        }
+        at += n;
+        counter += 1;
+    }
+}
+
+fn withoutLeadingZeros(bytes: Slice<u8>) -> Slice<u8> {
+    var start: usize = 0;
+    while (start < bytes.length && bytes[start] == 0) {
+        start += 1;
+    }
+    return bytes[start..];
+}
+
+/// Big-endian `bytes` into `limbs`, least significant limb first; the limbs must hold them.
+fn limbsFromBytes(bytes: Slice<u8>, limbs: SliceMut<u64>) {
+    limbs.fill(0);
+    for (i in 0..bytes.length) {
+        let place = bytes.length - 1 - i;
+        limbs[place / 8] = limbs[place / 8] | ((bytes[i] as u64) << (8 * (place % 8)) as u64);
+    }
+}
+
+/// Whether a < m, limb by limb from the top.
+fn lessThan(a: Slice<u64>, m: Slice<u64>) -> bool {
+    var i = a.length;
+    while (i > 0) {
+        i -= 1;
+        if (a[i] != m[i]) {
+            return a[i] < m[i];
+        }
+    }
+    return false;
+}
+
+/// x = 2x mod m, for x below m.
+fn doubleMod(x: SliceMut<u64>, m: Slice<u64>) {
+    var carry: u64 = 0;
+    for (i in 0..x.length) {
+        let next = x[i] >> 63;
+        x[i] = (x[i] << 1) | carry;
+        carry = next;
+    }
+    if (carry == 1 || !lessThan(x, m)) {
+        var owing: u64 = 0;
+        for (i in 0..x.length) {
+            let (d, b) = x[i].borrowingSub(m[i], owing);
+            x[i] = d;
+            owing = b;
+        }
+    }
+}
+
+// ---- PEM and DER ----
+
+/// The first PEM block's base64 body, decoded into `der`. False when there is no block, or it is not base64.
+fn pemBody(pem: Slice<u8>, der: borrow mut Vector<u8>) -> Result<bool, AllocError> {
+    let begin = match (pem.indexOf("-----BEGIN ".bytes())) {
+        Some(b) => b,
+        null => { return Ok(false); }
+    };
+    let afterBegin = begin + 11;
+    let labelEnd = match (pem[afterBegin..].indexOf("-----".bytes())) {
+        Some(e) => afterBegin + e + 5,
+        null => { return Ok(false); }
+    };
+    let end = match (pem[labelEnd..].indexOf("-----END ".bytes())) {
+        Some(e) => labelEnd + e,
+        null => { return Ok(false); }
+    };
+    return base64Decode(pem[labelEnd..end], der);
+}
+
+/// Base64 (RFC 4648 §4) with whitespace ignored and `=` padding, appended to `out`. False for other characters.
+fn base64Decode(text: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, AllocError> {
+    var bits: u32 = 0;
+    var count: u32 = 0;
+    var ended = false;
+    for (c in text) {
+        if (c == ' ' || c == '\n' || c == '\r' || c == '\t') {
+            continue;
+        }
+        if (c == '=') {
+            ended = true;
+            continue;
+        }
+        if (ended) {
+            return Ok(false);
+        }
+        var v: u32 = 0;
+        if (c >= 'A' && c <= 'Z') {
+            v = (c - 'A') as u32;
+        } else if (c >= 'a' && c <= 'z') {
+            v = (c - 'a') as u32 + 26;
+        } else if (c >= '0' && c <= '9') {
+            v = (c - '0') as u32 + 52;
+        } else if (c == '+') {
+            v = 62;
+        } else if (c == '/') {
+            v = 63;
+        } else {
+            return Ok(false);
+        }
+        bits = (bits << 6) | v;
+        count += 6;
+        if (count >= 8) {
+            count -= 8;
+            out.pushLE(truncate<u8>(bits >> count))?;
+            bits = bits & ((1u32 << count) - 1);
+        }
+    }
+    return Ok(true);
+}
+
+/// The DER item at `at` with tag `tag` (definite length, at most 4 length bytes): where its contents are, with `at`
+/// moved past it. Null for another tag or a length past the end.
+fn derItem(body: Slice<u8>, at: borrow mut usize, tag: u8) -> Span? {
+    if (at + 2 > body.length || body[at] != tag) {
+        return null;
+    }
+    var p = at + 1;
+    var length: usize = body[p] as usize;
+    p += 1;
+    if (length >= 0x80) {
+        let count = length - 0x80;
+        if (count == 0 || count > 4 || p + count > body.length) {
+            return null;
+        }
+        length = 0;
+        for (i in 0..count) {
+            length = (length << 8) | (body[p + i] as usize);
+        }
+        p += count;
+    }
+    if (length > body.length - p) {
+        return null;
+    }
+    at = p + length;
+    return Span { at: p, length: length };
+}

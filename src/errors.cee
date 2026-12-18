@@ -1,0 +1,168 @@
+import ceetls_tls.TlsError;
+
+/// What went wrong in a MySQL or MariaDB operation.
+public enum MySqlError {
+    /// The socket failed, or the operation was cancelled.
+    Io(AsyncError),
+    /// TLS failed: the handshake, the server's certificate, or the session afterwards.
+    Tls(TlsError),
+    OutOfMemory,
+    /// The configuration requires TLS (`ssl-mode=required` or stricter) and the server does not offer it.
+    TlsRefused,
+    /// The server asked for an authentication plugin this client does not have (`client_ed25519`, `dialog`,
+    /// `auth_gssapi_client`, …), or for one this configuration does not allow: `mysql_clear_password` without
+    /// `enable-cleartext-plugin` and TLS.
+    UnsupportedAuthentication,
+    /// The password must go to the server in full (`caching_sha2_password`'s full authentication, or
+    /// `sha256_password`), and there is no safe way to send it: no TLS, no `server-public-key`, and
+    /// `get-server-public-key` is off.
+    InsecureAuthentication,
+    /// The server sent an ERR packet: its error number, SQL state and message.
+    Server(MySqlServerError),
+    /// The server sent something this client did not expect, or a malformed packet.
+    Protocol,
+    /// The server closed the connection.
+    Closed,
+    /// An earlier operation on this connection was cancelled or failed partway, so the stream is out of step and the
+    /// connection must be dropped.
+    Broken,
+    /// A connection URL could not be read, or a value in it is out of range.
+    Config,
+    /// A statement's parameters do not match its placeholders: too few or too many values.
+    Parameters,
+    /// A packet or a value is larger than the protocol allows (1 GiB).
+    TooLarge,
+    /// A deadline from the configuration passed: connecting took longer than `connect-timeout`.
+    Timeout,
+}
+
+/// Words for `MySqlError`s.
+public struct MySqlErrors {
+    /// A short English description of `error`; for `Server`, the server's own message.
+    public fn describe(error: borrow MySqlError) -> StringView {
+        match (error) {
+            MySqlError.Io(_) => { return "socket error"; }
+            MySqlError.Tls(_) => { return "TLS error"; }
+            MySqlError.OutOfMemory => { return "out of memory"; }
+            MySqlError.TlsRefused => { return "the server does not offer TLS"; }
+            MySqlError.UnsupportedAuthentication => { return "unsupported authentication plugin"; }
+            MySqlError.InsecureAuthentication => {
+                return "the password can only be sent over TLS or with the server's RSA public key";
+            }
+            MySqlError.Server(e) => { return e.message(); }
+            MySqlError.Protocol => { return "protocol error"; }
+            MySqlError.Closed => { return "the server closed the connection"; }
+            MySqlError.Broken => { return "the connection is out of step after an earlier failure"; }
+            MySqlError.Config => { return "invalid connection setting"; }
+            MySqlError.Parameters => { return "the parameters do not match the statement's placeholders"; }
+            MySqlError.TooLarge => { return "packet or value too large"; }
+            MySqlError.Timeout => { return "timed out"; }
+        }
+    }
+
+    /// The server's error number (such as 1062, a duplicate key), or 0 for an error that is not the server's.
+    public fn code(error: borrow MySqlError) -> u16 {
+        match (error) {
+            MySqlError.Server(e) => { return e.code(); }
+            _ => { return 0; }
+        }
+    }
+
+    /// The five-character SQL state (such as `23000`), or `""` for an error that is not the server's.
+    public fn sqlState(error: borrow MySqlError) -> StringView {
+        match (error) {
+            MySqlError.Server(e) => { return e.sqlState(); }
+            _ => { return ""; }
+        }
+    }
+
+    /// Appends a full message to `out`: `ERROR 1062 (23000): Duplicate entry 'a' for key 'PRIMARY'` for a server
+    /// error, the description otherwise.
+    public fn write(error: borrow MySqlError, out: borrow mut String) -> Result<void, AllocError> {
+        match (error) {
+            MySqlError.Server(e) => {
+                let number = e.code();
+                let state = e.sqlState();
+                let message = e.message();
+                return out.format($"ERROR {number} ({state}): {message}");
+            }
+            _ => { return out.append(MySqlErrors.describe(error)); }
+        }
+    }
+}
+
+fn allocated(outcome: Result<void, AllocError>) -> Result<void, MySqlError> {
+    match (outcome) {
+        Ok() => { return Ok(); }
+        Err(_) => { return Err(MySqlError.OutOfMemory); }
+    }
+}
+
+/// An ERR packet's fields: the error number, the SQL state and the message, as the server sent them.
+@noncopy
+public struct MySqlServerError {
+    private number: u16;
+    private state: [u8; 5];
+    private text: String;
+
+    /// An error with these fields: for tests, and for code that reports one of its own in the server's terms.
+    public fn create(code: u16, sqlState: StringView, message: StringView) -> Result<MySqlServerError, AllocError> {
+        var state = [0x48u8, 0x59, 0x30, 0x30, 0x30]; // HY000, the general error
+        if (sqlState.length == 5) {
+            state[..].copyFrom(sqlState.bytes());
+        }
+        return Ok(MySqlServerError { number: code, state: state, text: String.from(message)? });
+    }
+
+    /// The error number: 1062 a duplicate key, 1213 a deadlock, 1205 a lock wait timeout, 1045 access denied, …
+    public fn code(borrow this) -> u16 => this.number;
+
+    /// The SQL state, such as `23000` (an integrity constraint), `40001` (a deadlock) or `HY000` (general).
+    public fn sqlState(borrow this) -> StringView => StringView.fromUtf8(this.state[..]) ?? "HY000";
+
+    /// The message.
+    public fn message(borrow this) -> StringView => this.text.view();
+
+    /// Whether this is a unique or primary key violation (1062, 1586).
+    public fn isDuplicateKey(borrow this) -> bool => this.number == 1062 || this.number == 1586;
+
+    /// Whether this is a deadlock (1213) or a lock wait timeout (1205): the transaction may be retried.
+    public fn isLockFailure(borrow this) -> bool => this.number == 1213 || this.number == 1205;
+}
+
+/// Reads an ERR packet (its 0xFF first): the error number, `#` and the SQL state when the protocol is 4.1, and
+/// the message. Invalid UTF-8 in the message is replaced, since the message is only for people.
+fn readServerError(body: Slice<u8>) -> Result<MySqlServerError, MySqlError> {
+    if (body.length < 3 || body[0] != 0xFF) {
+        return Err(MySqlError.Protocol);
+    }
+    let code = body.readLE<u16>(1);
+    var state = [0x48u8, 0x59, 0x30, 0x30, 0x30];
+    var at: usize = 3;
+    if (body.length >= 9 && body[3] == '#') {
+        state[..].copyFrom(body[4..9]);
+        at = 9;
+    }
+    var text = String.create();
+    let message = body[at..];
+    match (StringView.fromUtf8(message)) {
+        Some(m) => { allocated(text.append(m))?; }
+        null => {
+            for (b in message) {
+                if (b < 0x80) {
+                    if (text.appendChar(b as u32).isErr()) {
+                        return Err(MySqlError.OutOfMemory);
+                    }
+                } else {
+                    allocated(text.append("?"))?;
+                }
+            }
+        }
+    }
+    for (b in state) {
+        if (b < 0x20 || b > 0x7E) {
+            return Err(MySqlError.Protocol);
+        }
+    }
+    return Ok(MySqlServerError { number: code, state: state, text: text });
+}

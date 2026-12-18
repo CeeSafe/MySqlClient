@@ -1,0 +1,447 @@
+import ceetls_tls.TlsConfig;
+
+/// Whether and how a connection uses TLS, as MySQL's `--ssl-mode`.
+public enum SslMode {
+    /// Plain TCP only (`DISABLED`).
+    Disable,
+    /// TLS if the server offers it, without checking its certificate (`PREFERRED`, MySQL's default). Protects against
+    /// passive eavesdropping only.
+    Prefer,
+    /// TLS always, without checking the certificate (`REQUIRED`).
+    Require,
+    /// TLS always, with the certificate chain checked against the trusted roots, but not the host name (`VERIFY_CA`).
+    VerifyCa,
+    /// TLS always, with the chain and the host name checked (`VERIFY_IDENTITY`). The right choice across any
+    /// untrusted network.
+    VerifyFull,
+}
+
+/// The default time `MySqlConnection.connect` may take, in milliseconds.
+const DEFAULT_CONNECT_TIMEOUT_MILLIS: u64 = 10000;
+/// The default number of prepared statements a connection keeps.
+const DEFAULT_STATEMENTS: usize = 128;
+
+/// Where and how to connect. Build one with `create` or `parse`, then share it: `MySqlConnection.connect` only
+/// borrows it, and its TLS configuration (with the trusted roots already loaded) serves every connection.
+@noncopy
+public struct MySqlConfig {
+    private hostName: String;
+    private portNumber: u16;
+    private databaseName: String;
+    private userName: String;
+    private secret: String;
+    private application: String;
+    private collationName: String;
+    private ssl: SslMode;
+    private tlsConfig: TlsConfig?;
+    private statementLimit: usize;
+    private timeoutMillis: u64;
+    private publicKeyPem: Vector<u8>;
+    private fetchPublicKey: bool;
+    private cleartext: bool;
+    private countFound: bool;
+    private multipleStatements: bool;
+
+    /// A configuration for `user` on `host`:3306, database `database` (none when empty), with `ssl-mode=PREFERRED`.
+    public fn create(
+        host: StringView,
+        user: StringView,
+        password: StringView,
+        database: StringView,
+    ) -> Result<MySqlConfig, MySqlError> {
+        var config = MySqlConfig.empty();
+        allocated(config.hostName.append(host))?;
+        allocated(config.userName.append(user))?;
+        allocated(config.secret.append(password))?;
+        allocated(config.databaseName.append(database))?;
+        config.sslMode(SslMode.Prefer)?;
+        return Ok(config);
+    }
+
+    fn empty() -> MySqlConfig => MySqlConfig {
+        hostName: String.create(),
+        portNumber: 3306,
+        databaseName: String.create(),
+        userName: String.create(),
+        secret: String.create(),
+        application: String.create(),
+        collationName: String.create(),
+        ssl: SslMode.Disable,
+        tlsConfig: null,
+        statementLimit: DEFAULT_STATEMENTS,
+        timeoutMillis: DEFAULT_CONNECT_TIMEOUT_MILLIS,
+        publicKeyPem: Vector<u8>.create(),
+        fetchPublicKey: false,
+        cleartext: false,
+        countFound: false,
+        multipleStatements: true,
+    };
+
+    /// Reads a URL: `mysql://user:password@host:3306/database?ssl-mode=REQUIRED` (`mariadb://` too; percent-escapes
+    /// are decoded; an IPv6 address goes in brackets). Every part but the host is optional: the port defaults to 3306,
+    /// and with no database the session has none until `USE` or `selectDatabase`.
+    ///
+    /// The query's keys are case-insensitive, and `-` and `_` in them are ignored (`ssl-mode`, `ssl_mode`, `sslMode`):
+    ///
+    /// - `ssl-mode`: `DISABLED`, `PREFERRED` (the default), `REQUIRED`, `VERIFY_CA` or `VERIFY_IDENTITY` (also
+    ///   libpq's `disable`, `prefer`, `require`, `verify-ca` and `verify-full`);
+    /// - `collation`: run `SET NAMES utf8mb4 COLLATE …` after connecting (the handshake asks for
+    ///   `utf8mb4_general_ci`, which MySQL and MariaDB both know); `charset` takes only `utf8mb4`;
+    /// - `connect-timeout`: seconds that connecting may take (10; 0 for no limit);
+    /// - `statement-cache-capacity`: prepared statements kept per connection (128; 0 turns the cache off);
+    /// - `get-server-public-key` (or `allowPublicKeyRetrieval`): ask the server for its RSA key when
+    ///   `caching_sha2_password` or `sha256_password` needs the whole password and there is no TLS;
+    /// - `enable-cleartext-plugin`: allow `mysql_clear_password`, over TLS only;
+    /// - `found-rows` (or `client-found-rows`): count the rows an UPDATE matched instead of those it changed;
+    /// - `multi-statements`: whether a text query may hold several statements (true);
+    /// - `application-name` (or `program-name`): the `program_name` connection attribute.
+    ///
+    /// Booleans are `true`, `false`, `1`, `0`, `yes`, `no`, `on` or `off`. Other keys are ignored.
+    public fn parse(url: StringView) -> Result<MySqlConfig, MySqlError> {
+        var config = MySqlConfig.empty();
+        let trimmed = url.trim();
+        if (!trimmed.startsWith("mysql://") && !trimmed.startsWith("mariadb://")) {
+            return Err(MySqlError.Config);
+        }
+        let mode = config.readUrl(trimmed)?;
+        if (config.hostName.length == 0) {
+            allocated(config.hostName.append("localhost"))?;
+        }
+        if (config.userName.length == 0) {
+            return Err(MySqlError.Config);
+        }
+        config.sslMode(mode)?;
+        return Ok(config);
+    }
+
+    fn readUrl(borrow mut this, url: StringView) -> Result<SslMode, MySqlError> {
+        var mode = SslMode.Prefer;
+        // Byte offsets into `url`: [lo, hi) is the authority once the scheme, path and query are taken off.
+        var lo = match (url.indexOf("://")) {
+            Some(i) => i + 3,
+            null => { return Err(MySqlError.Config); }
+        };
+        var hi = url.length;
+        var queryAt = url.length;
+        match (url[lo..].indexOfByte('?')) {
+            Some(q) => {
+                queryAt = lo + q + 1;
+                hi = lo + q;
+            }
+            null => {}
+        }
+        var pathAt = hi;
+        match (url[lo..hi].indexOfByte('/')) {
+            Some(p) => {
+                pathAt = lo + p + 1;
+                hi = lo + p;
+            }
+            null => {}
+        }
+        match (url[lo..hi].lastIndexOf("@")) {
+            Some(at) => {
+                let credentials = url[lo..lo + at];
+                lo = lo + at + 1;
+                match (credentials.splitOnce(":")) {
+                    Some(halves) => {
+                        percentDecode(halves.left, mut this.userName)?;
+                        percentDecode(halves.right, mut this.secret)?;
+                    }
+                    null => { percentDecode(credentials, mut this.userName)?; }
+                }
+            }
+            null => {}
+        }
+        // The host: `[v6]:port`, `name:port`, or either without the port.
+        var hostLo = lo;
+        var hostHi = hi;
+        var portLo = hi;
+        if (url[lo..hi].startsWith("[")) {
+            let close = match (url[lo..hi].indexOfByte(']')) {
+                Some(c) => lo + c,
+                null => { return Err(MySqlError.Config); }
+            };
+            hostLo = lo + 1;
+            hostHi = close;
+            if (close + 1 < hi) {
+                if (url[close + 1] != ':') {
+                    return Err(MySqlError.Config);
+                }
+                portLo = close + 2;
+            }
+        } else {
+            match (url[lo..hi].lastIndexOf(":")) {
+                Some(c) => {
+                    hostHi = lo + c;
+                    portLo = lo + c + 1;
+                }
+                null => {}
+            }
+        }
+        percentDecode(url[hostLo..hostHi], mut this.hostName)?;
+        if (portLo < hi) {
+            this.portNumber = parsePort(url[portLo..hi])?;
+        }
+        let pathEnd = if (queryAt < url.length) queryAt - 1 else url.length;
+        if (pathAt < pathEnd) {
+            percentDecode(url[pathAt..pathEnd], mut this.databaseName)?;
+        }
+        for (pair in url[queryAt..].split("&")) {
+            if (pair.length == 0) {
+                continue;
+            }
+            let kv = pair.splitOnce("=") ?? { return Err(MySqlError.Config); };
+            var key = String.create();
+            for (b in kv.left.bytes()) {
+                if (b != '-' && b != '_') {
+                    let lower = if (b >= 'A' && b <= 'Z') b + 32 else b;
+                    if (key.appendChar(lower as u32).isErr()) {
+                        return Err(MySqlError.OutOfMemory);
+                    }
+                }
+            }
+            var value = String.create();
+            percentDecode(kv.right, mut value)?;
+            match (this.setting(key.view(), value.view())?) {
+                Some(m) => { mode = m; }
+                null => {}
+            }
+        }
+        return Ok(mode);
+    }
+
+    /// Applies one query key (lower case, without `-` and `_`); gives the SSL mode when the key was one.
+    fn setting(borrow mut this, key: StringView, value: StringView) -> Result<SslMode?, MySqlError> {
+        if (key == "sslmode") {
+            return Ok(parseSslMode(value)?);
+        } else if (key == "collation") {
+            for (b in value.bytes()) {
+                let word = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+                if (!word) {
+                    return Err(MySqlError.Config);
+                }
+            }
+            this.collationName.clear();
+            allocated(this.collationName.append(value))?;
+        } else if (key == "charset") {
+            if (!value.equalsIgnoreAsciiCase("utf8mb4")) {
+                return Err(MySqlError.Config);
+            }
+        } else if (key == "connecttimeout") {
+            let seconds = value.parseInt<u64>() ?? { return Err(MySqlError.Config); };
+            this.timeoutMillis = seconds.checkedMul(1000) ?? { return Err(MySqlError.Config); };
+        } else if (key == "statementcachecapacity" || key == "statementcache") {
+            this.statementLimit = value.parseInt<usize>() ?? { return Err(MySqlError.Config); };
+        } else if (key == "getserverpublickey" || key == "allowpublickeyretrieval") {
+            this.fetchPublicKey = parseBool(value)?;
+        } else if (key == "enablecleartextplugin") {
+            this.cleartext = parseBool(value)?;
+        } else if (key == "foundrows" || key == "clientfoundrows") {
+            this.countFound = parseBool(value)?;
+        } else if (key == "multistatements") {
+            this.multipleStatements = parseBool(value)?;
+        } else if (key == "applicationname" || key == "programname") {
+            this.application.clear();
+            allocated(this.application.append(value))?;
+        }
+        return Ok(null);
+    }
+
+    /// Sets the TLS mode. Every mode but `Disable` loads the system's trusted roots once, here.
+    public fn sslMode(borrow mut this, mode: SslMode) -> Result<void, MySqlError> {
+        this.ssl = mode;
+        match (mode) {
+            SslMode.Disable => {
+                this.tlsConfig = null;
+                return Ok();
+            }
+            _ => {}
+        }
+        var config = match (TlsConfig.client()) {
+            Ok(c) => c,
+            Err(e) => { return Err(MySqlError.Tls(e)); }
+        };
+        match (mode) {
+            SslMode.Prefer => { config.verifyPeer(false); }
+            SslMode.Require => { config.verifyPeer(false); }
+            _ => {}
+        }
+        this.tlsConfig = config;
+        return Ok();
+    }
+
+    /// Uses `config` for TLS instead of the one `sslMode` made: for a private CA (`trustPem`), a client certificate
+    /// (`useCertificate`), or `minVersion`. The mode decides whether TLS is required and whether the host name is
+    /// checked; `config` decides whether the chain is.
+    public fn useTls(borrow mut this, mode: SslMode, config: TlsConfig) {
+        this.ssl = mode;
+        this.tlsConfig = config;
+    }
+
+    /// The server's RSA public key in PEM, for `caching_sha2_password` and `sha256_password` without TLS: the
+    /// password is encrypted to it instead of being sent in the clear, and the key is never asked of the server.
+    /// It is the file the server names in `caching_sha2_password_public_key_path`.
+    public fn serverPublicKey(borrow mut this, pem: Slice<u8>) -> Result<void, MySqlError> {
+        this.publicKeyPem.clear();
+        return allocated(this.publicKeyPem.extend(pem));
+    }
+
+    /// Whether the server's RSA public key may be asked of it, when the whole password must be sent and there is no
+    /// TLS and no `serverPublicKey` (false by default). A man in the middle could answer with a key of its own and
+    /// read the password, so give the key itself, or use TLS, where the network is not trusted.
+    public fn getServerPublicKey(borrow mut this, allow: bool) {
+        this.fetchPublicKey = allow;
+    }
+
+    /// Whether `mysql_clear_password` may send the password as it is, which it does only over TLS (false by
+    /// default). PAM and LDAP accounts need it.
+    public fn enableCleartextPlugin(borrow mut this, allow: bool) {
+        this.cleartext = allow;
+    }
+
+    /// Whether an UPDATE's count is the rows it matched rather than those it changed (CLIENT_FOUND_ROWS).
+    public fn foundRows(borrow mut this, on: bool) {
+        this.countFound = on;
+    }
+
+    /// Whether a text query (`simpleQuery`, `batch`) may hold several statements separated by `;` (true by default).
+    /// Values bound to prepared statements are never part of the SQL, so this is a matter of policy, not of safety
+    /// for them.
+    public fn multiStatements(borrow mut this, on: bool) {
+        this.multipleStatements = on;
+    }
+
+    /// How many prepared statements each connection keeps (128 by default). 0 turns the cache off, so each statement
+    /// is prepared, executed and closed.
+    public fn statementCache(borrow mut this, size: usize) {
+        this.statementLimit = size;
+    }
+
+    /// How long `connect` may take, in milliseconds, from the name lookup to the end of authentication (10 seconds
+    /// by default; 0 for no limit).
+    public fn connectTimeout(borrow mut this, millis: u64) {
+        this.timeoutMillis = millis;
+    }
+
+    /// Sets the port.
+    public fn setPort(borrow mut this, port: u16) {
+        this.portNumber = port;
+    }
+
+    /// Sets the database the session starts in; empty for none.
+    public fn setDatabase(borrow mut this, name: StringView) -> Result<void, MySqlError> {
+        this.databaseName.clear();
+        return allocated(this.databaseName.append(name));
+    }
+
+    /// Sets the `program_name` connection attribute, which the server shows in `performance_schema`.
+    public fn applicationName(borrow mut this, name: StringView) -> Result<void, MySqlError> {
+        this.application.clear();
+        return allocated(this.application.append(name));
+    }
+
+    /// Sets the collation `connect` selects with `SET NAMES utf8mb4 COLLATE …` (letters, digits and `_`); empty for
+    /// the server's default for utf8mb4.
+    public fn collation(borrow mut this, name: StringView) -> Result<void, MySqlError> {
+        let _ = this.setting("collation", name)?;
+        return Ok();
+    }
+
+    public fn host(borrow this) -> StringView => this.hostName.view();
+    public fn port(borrow this) -> u16 => this.portNumber;
+    public fn database(borrow this) -> StringView => this.databaseName.view();
+    public fn user(borrow this) -> StringView => this.userName.view();
+    public fn mode(borrow this) -> SslMode => this.ssl;
+    fn password(borrow this) -> StringView => this.secret.view();
+    fn appName(borrow this) -> StringView => this.application.view();
+    fn collationText(borrow this) -> StringView => this.collationName.view();
+    fn tls(borrow this) -> borrow (TlsConfig?) => borrow this.tlsConfig;
+    fn statements(borrow this) -> usize => this.statementLimit;
+    fn timeout(borrow this) -> u64 => this.timeoutMillis;
+    fn publicKey(borrow this) -> Slice<u8> => this.publicKeyPem.view();
+    fn mayFetchPublicKey(borrow this) -> bool => this.fetchPublicKey;
+    fn mayUseCleartext(borrow this) -> bool => this.cleartext;
+    fn countsFoundRows(borrow this) -> bool => this.countFound;
+    fn allowsMultiStatements(borrow this) -> bool => this.multipleStatements;
+}
+
+fn parsePort(text: StringView) -> Result<u16, MySqlError> {
+    let p = text.parseInt<u16>() ?? { return Err(MySqlError.Config); };
+    if (p == 0) {
+        return Err(MySqlError.Config);
+    }
+    return Ok(p);
+}
+
+fn parseBool(value: StringView) -> Result<bool, MySqlError> {
+    if (value == "1" || value.equalsIgnoreAsciiCase("true") || value.equalsIgnoreAsciiCase("yes") ||
+        value.equalsIgnoreAsciiCase("on")) {
+        return Ok(true);
+    }
+    if (value == "0" || value.equalsIgnoreAsciiCase("false") || value.equalsIgnoreAsciiCase("no") ||
+        value.equalsIgnoreAsciiCase("off")) {
+        return Ok(false);
+    }
+    return Err(MySqlError.Config);
+}
+
+fn parseSslMode(value: StringView) -> Result<SslMode, MySqlError> {
+    if (value.equalsIgnoreAsciiCase("disabled") || value.equalsIgnoreAsciiCase("disable") ||
+        value.equalsIgnoreAsciiCase("false")) {
+        return Ok(SslMode.Disable);
+    }
+    if (value.equalsIgnoreAsciiCase("preferred") || value.equalsIgnoreAsciiCase("prefer")) {
+        return Ok(SslMode.Prefer);
+    }
+    if (value.equalsIgnoreAsciiCase("required") || value.equalsIgnoreAsciiCase("require") ||
+        value.equalsIgnoreAsciiCase("true")) {
+        return Ok(SslMode.Require);
+    }
+    if (value.equalsIgnoreAsciiCase("verify_ca") || value.equalsIgnoreAsciiCase("verify-ca")) {
+        return Ok(SslMode.VerifyCa);
+    }
+    if (value.equalsIgnoreAsciiCase("verify_identity") || value.equalsIgnoreAsciiCase("verify-identity") ||
+        value.equalsIgnoreAsciiCase("verify-full") || value.equalsIgnoreAsciiCase("verify_full")) {
+        return Ok(SslMode.VerifyFull);
+    }
+    return Err(MySqlError.Config);
+}
+
+fn hexDigit(c: u8) -> u8? {
+    if (c >= '0' && c <= '9') {
+        return c - '0';
+    }
+    if (c >= 'a' && c <= 'f') {
+        return c - 'a' + 10;
+    }
+    if (c >= 'A' && c <= 'F') {
+        return c - 'A' + 10;
+    }
+    return null;
+}
+
+/// Appends `text` to `out` with `%XX` escapes decoded; the result must be UTF-8.
+fn percentDecode(text: StringView, out: borrow mut String) -> Result<void, MySqlError> {
+    if (text.indexOfByte('%') == null) {
+        return allocated(out.append(text));
+    }
+    var bytes = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < text.length) {
+        let c = text[i];
+        if (c == '%') {
+            if (i + 2 >= text.length) {
+                return Err(MySqlError.Config);
+            }
+            let hi = hexDigit(text[i + 1]) ?? { return Err(MySqlError.Config); };
+            let lo = hexDigit(text[i + 2]) ?? { return Err(MySqlError.Config); };
+            allocated(bytes.push(hi * 16 + lo))?;
+            i += 3;
+        } else {
+            allocated(bytes.push(c))?;
+            i += 1;
+        }
+    }
+    let decoded = StringView.fromUtf8(bytes.view()) ?? { return Err(MySqlError.Config); };
+    return allocated(out.append(decoded));
+}

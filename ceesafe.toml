@@ -1,0 +1,10 @@
+[package]
+name = "mysql"
+version = "0.1.0"
+kind = "library"
+tests = ["tests"]
+ceesafec = ">=0.95.107"
+
+[dependencies]
+# TLS in CeeSafe, with no C library: the revision the laravel package builds with, so that one build has one ceetls.
+ceetls_tls = { git = "https://github.com/CeeSafe/ceetls.git", rev = "972652bc7c8bb7562f1bcc7f044b8a350507b120", dir = "tls" }

@@ -1,0 +1,380 @@
+// The MySQL client/server protocol's framing and basic types: packets of up to 16 MiB - 1 with a sequence number,
+// split and joined for longer payloads, and the length-encoded integers and strings that fill them.
+
+// ---- Capability flags (the client's and the server's) ----
+
+const CLIENT_LONG_PASSWORD: u32 = 0x1;
+const CLIENT_FOUND_ROWS: u32 = 0x2;
+const CLIENT_LONG_FLAG: u32 = 0x4;
+const CLIENT_CONNECT_WITH_DB: u32 = 0x8;
+const CLIENT_LOCAL_FILES: u32 = 0x80;
+const CLIENT_PROTOCOL_41: u32 = 0x200;
+const CLIENT_SSL: u32 = 0x800;
+const CLIENT_TRANSACTIONS: u32 = 0x2000;
+const CLIENT_SECURE_CONNECTION: u32 = 0x8000;
+const CLIENT_MULTI_STATEMENTS: u32 = 0x10000;
+const CLIENT_MULTI_RESULTS: u32 = 0x20000;
+const CLIENT_PS_MULTI_RESULTS: u32 = 0x40000;
+const CLIENT_PLUGIN_AUTH: u32 = 0x80000;
+const CLIENT_CONNECT_ATTRS: u32 = 0x100000;
+const CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA: u32 = 0x200000;
+const CLIENT_DEPRECATE_EOF: u32 = 0x1000000;
+
+// ---- Commands ----
+
+const COM_QUIT: u8 = 0x01;
+const COM_INIT_DB: u8 = 0x02;
+const COM_QUERY: u8 = 0x03;
+const COM_PING: u8 = 0x0E;
+const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_CLOSE: u8 = 0x19;
+const COM_RESET_CONNECTION: u8 = 0x1F;
+
+// ---- Column types (`MYSQL_TYPE_…`), as `MySqlRows.columnType` gives them ----
+
+public const TYPE_DECIMAL: u8 = 0;
+public const TYPE_TINY: u8 = 1;
+public const TYPE_SHORT: u8 = 2;
+public const TYPE_LONG: u8 = 3;
+public const TYPE_FLOAT: u8 = 4;
+public const TYPE_DOUBLE: u8 = 5;
+public const TYPE_NULL: u8 = 6;
+public const TYPE_TIMESTAMP: u8 = 7;
+public const TYPE_LONGLONG: u8 = 8;
+public const TYPE_INT24: u8 = 9;
+public const TYPE_DATE: u8 = 10;
+public const TYPE_TIME: u8 = 11;
+public const TYPE_DATETIME: u8 = 12;
+public const TYPE_YEAR: u8 = 13;
+public const TYPE_NEWDATE: u8 = 14;
+public const TYPE_VARCHAR: u8 = 15;
+public const TYPE_BIT: u8 = 16;
+public const TYPE_TIMESTAMP2: u8 = 17;
+public const TYPE_DATETIME2: u8 = 18;
+public const TYPE_TIME2: u8 = 19;
+public const TYPE_VECTOR: u8 = 242;
+public const TYPE_JSON: u8 = 245;
+public const TYPE_NEWDECIMAL: u8 = 246;
+public const TYPE_ENUM: u8 = 247;
+public const TYPE_SET: u8 = 248;
+public const TYPE_TINY_BLOB: u8 = 249;
+public const TYPE_MEDIUM_BLOB: u8 = 250;
+public const TYPE_LONG_BLOB: u8 = 251;
+public const TYPE_BLOB: u8 = 252;
+public const TYPE_VAR_STRING: u8 = 253;
+public const TYPE_STRING: u8 = 254;
+public const TYPE_GEOMETRY: u8 = 255;
+
+// ---- Column flags, as `MySqlRows.columnFlags` gives them ----
+
+public const FLAG_NOT_NULL: u16 = 0x1;
+public const FLAG_PRIMARY_KEY: u16 = 0x2;
+public const FLAG_UNIQUE_KEY: u16 = 0x4;
+public const FLAG_MULTIPLE_KEY: u16 = 0x8;
+public const FLAG_BLOB: u16 = 0x10;
+public const FLAG_UNSIGNED: u16 = 0x20;
+public const FLAG_ZEROFILL: u16 = 0x40;
+public const FLAG_BINARY: u16 = 0x80;
+public const FLAG_ENUM: u16 = 0x100;
+public const FLAG_AUTO_INCREMENT: u16 = 0x200;
+public const FLAG_TIMESTAMP: u16 = 0x400;
+public const FLAG_SET: u16 = 0x800;
+
+/// The character set number of binary strings (`BINARY`, `VARBINARY`, `BLOB`): a column with it holds bytes.
+public const CHARSET_BINARY: u16 = 63;
+/// utf8mb4_general_ci, the collation the handshake asks for: known to MySQL 5.5.3 and later and to MariaDB.
+const COLLATION_UTF8MB4_GENERAL_CI: u8 = 45;
+
+// ---- Server status flags (OK and EOF packets) ----
+
+public const STATUS_IN_TRANS: u16 = 0x1;
+public const STATUS_AUTOCOMMIT: u16 = 0x2;
+public const STATUS_MORE_RESULTS_EXISTS: u16 = 0x8;
+public const STATUS_NO_GOOD_INDEX_USED: u16 = 0x10;
+public const STATUS_NO_INDEX_USED: u16 = 0x20;
+public const STATUS_IN_TRANS_READONLY: u16 = 0x2000;
+
+/// The largest payload of one packet: 2^24 - 1. A longer payload is split into packets of this size and one shorter
+/// (possibly empty) packet after them.
+const MAX_FRAME: usize = 0xFFFFFF;
+
+/// The largest logical packet accepted from a server or sent to it: 1 GiB, the server's own top `max_allowed_packet`.
+const MAX_PACKET: usize = 1024 * 1024 * 1024;
+
+/// Where a value sits in a packet's body: `length` bytes from `at`.
+struct Span {
+    at: usize;
+    length: usize;
+}
+
+// ---- Length-encoded integers and strings ----
+
+/// Appends `n` as a length-encoded integer: one byte below 251, else 0xFC and 2 bytes, 0xFD and 3, or 0xFE and 8.
+fn putLenenc(out: borrow mut Vector<u8>, n: u64) -> Result<void, AllocError> {
+    if (n < 251) {
+        return out.pushLE(truncate<u8>(n));
+    }
+    if (n < 0x10000) {
+        out.pushLE(0xFCu8)?;
+        return out.pushLE(truncate<u16>(n));
+    }
+    if (n < 0x1000000) {
+        out.pushLE(0xFDu8)?;
+        out.pushLE(truncate<u16>(n))?;
+        return out.pushLE(truncate<u8>(n >> 16));
+    }
+    out.pushLE(0xFEu8)?;
+    return out.pushLE(n);
+}
+
+/// Appends `bytes` with their length first, as a length-encoded integer.
+fn putLenencBytes(out: borrow mut Vector<u8>, bytes: Slice<u8>) -> Result<void, AllocError> {
+    putLenenc(out, bytes.length as u64)?;
+    return out.extend(bytes);
+}
+
+/// Appends `bytes` and a NUL.
+fn putNulTerminated(out: borrow mut Vector<u8>, bytes: Slice<u8>) -> Result<void, AllocError> {
+    out.extend(bytes)?;
+    return out.pushLE(0u8);
+}
+
+/// Reads a length-encoded integer at `at` and moves `at` past it. Fails on 0xFB (NULL, which only a text row may
+/// hold), on 0xFF, and past the end.
+fn readLenenc(body: Slice<u8>, at: borrow mut usize) -> Result<u64, MySqlError> {
+    if (at >= body.length) {
+        return Err(MySqlError.Protocol);
+    }
+    let first = body[at];
+    if (first < 0xFB) {
+        at += 1;
+        return Ok(first as u64);
+    }
+    var width: usize = 0;
+    if (first == 0xFC) {
+        width = 2;
+    } else if (first == 0xFD) {
+        width = 3;
+    } else if (first == 0xFE) {
+        width = 8;
+    } else {
+        return Err(MySqlError.Protocol);
+    }
+    if (body.length - at - 1 < width) {
+        return Err(MySqlError.Protocol);
+    }
+    var n: u64 = 0;
+    for (i in 0..width) {
+        n = n | ((body[at + 1 + i] as u64) << (8 * i) as u64);
+    }
+    at += 1 + width;
+    return Ok(n);
+}
+
+/// Reads a length-encoded string at `at`: gives where its bytes are, and moves `at` past them.
+fn readLenencSpan(body: Slice<u8>, at: borrow mut usize) -> Result<Span, MySqlError> {
+    let n = readLenenc(body, mut at)?;
+    if (n > (body.length - at) as u64) {
+        return Err(MySqlError.Protocol);
+    }
+    let length = truncate<usize>(n);
+    let span = Span { at: at, length: length };
+    at += length;
+    return Ok(span);
+}
+
+/// Reads a NUL-terminated string at `at`: gives where its bytes are, and moves `at` past the NUL.
+fn readNulSpan(body: Slice<u8>, at: borrow mut usize) -> Result<Span, MySqlError> {
+    if (at > body.length) {
+        return Err(MySqlError.Protocol);
+    }
+    let end = match (body[at..].indexOfByte(0)) {
+        Some(e) => e,
+        null => { return Err(MySqlError.Protocol); }
+    };
+    let span = Span { at: at, length: end };
+    at += end + 1;
+    return Ok(span);
+}
+
+// ---- Framing ----
+
+/// Appends `payload` to `out` as packets numbered from `sequence`: one, or for 16 MiB - 1 bytes and more, as many
+/// full packets as fit and a shorter one after them, empty when the payload is a multiple of 16 MiB - 1. Gives the
+/// sequence number of the packet after them.
+fn appendFrames(out: borrow mut Vector<u8>, payload: Slice<u8>, sequence: u8) -> Result<u8, AllocError> {
+    var seq = sequence;
+    var at: usize = 0;
+    loop {
+        let length = (payload.length - at).min(MAX_FRAME);
+        out.reserve(4 + length)?;
+        out.pushLE(truncate<u16>(length))?;
+        out.pushLE(truncate<u8>(length >> 16))?;
+        out.pushLE(seq)?;
+        out.extend(payload[at..at + length])?;
+        seq = seq.wrappingAdd(1);
+        at += length;
+        if (length < MAX_FRAME) {
+            return Ok(seq);
+        }
+    }
+}
+
+/// Bytes read from a server, and the packets in them. The socket's reads go into `room()`, then `filled(n)`; `next()`
+/// takes one whole packet when there is one, joining the parts of a packet longer than 16 MiB - 1, and checks its
+/// sequence number. The packet's body is `body()` until the next `next()`.
+@noncopy
+struct PacketReader {
+    /// Received bytes; `[start, end)` is not consumed yet.
+    input: Vector<u8>;
+    start: usize;
+    end: usize;
+    /// The parts of a long packet joined so far, while `joining`.
+    joined: Vector<u8>;
+    joining: bool;
+    /// Where the last packet's body is: in `joined` when `bodyJoined`, else in `input`.
+    bodyAt: usize;
+    bodyLength: usize;
+    bodyJoined: bool;
+    /// The sequence number the next packet must have.
+    sequence: u8;
+
+    fn create(size: usize) -> Result<PacketReader, AllocError> {
+        var input = Vector<u8>.create();
+        input.resize(size, 0)?;
+        return Ok(PacketReader {
+            input: input,
+            start: 0,
+            end: 0,
+            joined: Vector<u8>.create(),
+            joining: false,
+            bodyAt: 0,
+            bodyLength: 0,
+            bodyJoined: false,
+            sequence: 0,
+        });
+    }
+
+    /// Bytes received and not yet taken as packets.
+    fn pending(borrow this) -> usize => this.end - this.start;
+
+    /// Makes room for at least `need` unread bytes in all, moving the unread ones to the front or growing the buffer,
+    /// and always for at least one more byte.
+    fn reserve(borrow mut this, need: usize) -> Result<void, MySqlError> {
+        if (need > MAX_FRAME + 4) {
+            return Err(MySqlError.TooLarge);
+        }
+        if (this.start + need > this.input.length || this.end == this.input.length) {
+            let unread = this.end - this.start;
+            if (this.start > 0) {
+                this.input.viewMut().copyWithin(this.start, 0, unread);
+                this.start = 0;
+                this.end = unread;
+            }
+            if (need > this.input.length || this.end == this.input.length) {
+                let size = if (need > this.input.length) need else this.input.length * 2;
+                allocated(this.input.resize(size, 0))?;
+            }
+        }
+        return Ok();
+    }
+
+    /// Where the socket's next read goes.
+    fn room(borrow mut this) -> SliceMut<u8> {
+        let end = this.end;
+        return borrow mut this.input[end..];
+    }
+
+    /// Records that the socket's last read put `n` bytes into `room()`.
+    fn filled(borrow mut this, n: usize) {
+        this.end += n;
+    }
+
+    /// Appends received bytes: for tests, which have no socket.
+    fn feed(borrow mut this, bytes: Slice<u8>) -> Result<void, MySqlError> {
+        var at: usize = 0;
+        while (at < bytes.length) {
+            this.reserve((this.pending() + 1).min(MAX_FRAME + 4))?;
+            let room = this.room();
+            let n = room.length.min(bytes.length - at);
+            room[0..n].copyFrom(bytes[at..at + n]);
+            this.filled(n);
+            at += n;
+        }
+        return Ok();
+    }
+
+    /// Takes the next whole packet: true when there is one (its body is `body()`), false when more bytes are needed,
+    /// and then `wanted()` says how many in all.
+    fn next(borrow mut this) -> Result<bool, MySqlError> {
+        loop {
+            if (this.end - this.start < 4) {
+                return Ok(false);
+            }
+            let header = this.input.view();
+            let length = (header.readLE<u16>(this.start) as usize) | ((header[this.start + 2] as usize) << 16);
+            let seq = header[this.start + 3];
+            if (this.end - this.start < 4 + length) {
+                return Ok(false);
+            }
+            if (seq != this.sequence) {
+                return Err(MySqlError.Protocol);
+            }
+            this.sequence = seq.wrappingAdd(1);
+            let at = this.start + 4;
+            this.start = at + length;
+            if (length == MAX_FRAME || this.joining) {
+                if (!this.joining) {
+                    this.joined.clear();
+                    this.joining = true;
+                }
+                if (this.joined.length + length > MAX_PACKET) {
+                    return Err(MySqlError.TooLarge);
+                }
+                let part = this.input.view();
+                allocated(this.joined.extend(part[at..at + length]))?;
+                if (length == MAX_FRAME) {
+                    continue; // more parts follow
+                }
+                this.joining = false;
+                this.bodyJoined = true;
+                this.bodyAt = 0;
+                this.bodyLength = this.joined.length;
+            } else {
+                this.bodyJoined = false;
+                this.bodyAt = at;
+                this.bodyLength = length;
+            }
+            if (this.start == this.end) {
+                this.start = 0;
+                this.end = 0;
+            }
+            return Ok(true);
+        }
+    }
+
+    /// How many unread bytes the next packet needs before `next` can take it: its header, then its whole frame.
+    fn wanted(borrow this) -> usize {
+        let unread = this.end - this.start;
+        if (unread < 4) {
+            return 4;
+        }
+        let header = this.input.view();
+        let length = (header.readLE<u16>(this.start) as usize) | ((header[this.start + 2] as usize) << 16);
+        return 4 + length;
+    }
+
+    /// The body of the packet `next` took last.
+    fn body(borrow this) -> Slice<u8> {
+        if (this.bodyJoined) {
+            return this.joined[this.bodyAt..this.bodyAt + this.bodyLength];
+        }
+        return this.input[this.bodyAt..this.bodyAt + this.bodyLength];
+    }
+
+    /// Starts a new command's exchange: the server's first reply is numbered `sequence`.
+    fn expect(borrow mut this, sequence: u8) {
+        this.sequence = sequence;
+    }
+}

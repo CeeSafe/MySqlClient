@@ -1,0 +1,478 @@
+// The authentication exchanges, against a scripted server on 127.0.0.1 written here. MariaDB has no
+// caching_sha2_password or sha256_password, so these are their tests: the packets are the ones MySQL's
+// documentation gives for each exchange (fast authentication, full authentication with the server's RSA key asked
+// for or configured, refusal without TLS or a key, an auth switch, sha256_password), and the server here checks the
+// client's every answer, decrypting the RSA-OAEP ones with the test key's private exponent.
+
+const AUTH_NONCE: StringView = "abcdefghijklmnopqrst";
+const SWITCH_NONCE: StringView = "ABCDEFGHIJKLMNOPQRST";
+const PASSWORD: StringView = "cee_test_pw";
+
+const KEY_MODULUS: StringView = "dfb2299300cb2f98011d3a123aa2d186be40005c8849b640205b8417600f77f3d87b3a93cbc4e750934546bdfec06c1b212634ab8e70df623eb24b48053ea96c57c751f241184fbabbab3a3c6861a678eba09b89b639661bac6924b363d6e0448053f61aa5088133c4af183236fc10caacb5dfc4711d987115bee3d2872c1752ee3d190f628b5a870db0616511f6f0c54305ea2dca3ea41909f02616d94462a6b9ee6a7d68b78f556227e0652e65e2ef2966c8aaf7d824b18387c5132b08a5846f5acdbc2628a403661c92b367e324b5e438d132a2edd915c119709e9705b626f1e5340da29ca5d38cd5186d159e1125afd00870a99bf4414408d6b52d1d44e5";
+
+const KEY_PRIVATE: StringView = "5e06fa11b80e3041c10a237c41186a612c7c238ac1a0d6522b27bca4c4b48bd3bc45c41016e17be7b317b60e2bd47f3c8219189f9a1e98cf27927331613eff2132de6df419e799afe0adaf2b7026c7be6130dfe02970041b12c41970ac41488092be781ea80b249ff9872df1018abf9629b5c34ac3cf50620c657246ee999a6d70cd1fc0518239f43e29ae9de10add8cab32d29789d9b11c83ab111e9fed51e832ed5bc22ff9431d7d08e4fcd4151a02abee1b275c77a46825403ef3c2add24024ac91e887451945f8eb7abb4e4e74688fa49d41a3a10c4e5fa78d38d3e156d73fd5cad087b41f570f1441f7b9d95365bace534b20759499df7915dee74e010b";
+
+/// The test key's public half, as a MySQL server sends it.
+const KEY_PEM: StringView = """
+    -----BEGIN PUBLIC KEY-----
+    MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA37IpkwDLL5gBHToSOqLR
+    hr5AAFyISbZAIFuEF2APd/PYezqTy8TnUJNFRr3+wGwbISY0q45w32I+sktIBT6p
+    bFfHUfJBGE+6u6s6PGhhpnjroJuJtjlmG6xpJLNj1uBEgFP2GqUIgTPErxgyNvwQ
+    yqy138RxHZhxFb7j0ocsF1LuPRkPYotahw2wYWUR9vDFQwXqLco+pBkJ8CYW2URi
+    prnuan1ot49VYifgZS5l4u8pZsiq99gksYOHxRMrCKWEb1rNvCYopANmHJKzZ+Mk
+    teQ40TKi7dkVwRlwnpcFtibx5TQNopyl04zVGG0VnhElr9AIcKmb9EFECNa1LR1E
+    5QIDAQAB
+    -----END PUBLIC KEY-----
+    """;
+
+fn fromHex(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        out.push((hexDigit(b[i])! << 4) | hexDigit(b[i + 1])!)!;
+        i += 2;
+    }
+    return out;
+}
+
+/// What the scripted server does.
+enum Script {
+    /// caching_sha2_password, with the scramble right: 0x01 0x03 (fast authentication), then OK.
+    FastAuth,
+    /// caching_sha2_password, not in the server's cache: 0x01 0x04 (full authentication); the client asks for the
+    /// key (0x02), gets it, and sends the password encrypted to it.
+    FetchKey,
+    /// The same with the key configured on the client, which sends the encrypted password at once.
+    ConfiguredKey,
+    /// Full authentication with no TLS and no key: the client must give up rather than send the password.
+    NoKey,
+    /// The account's plugin is not the server's default: mysql_native_password first, then an AuthSwitchRequest to
+    /// caching_sha2_password with a new nonce.
+    Switch,
+    /// sha256_password with the key asked for: 0x01 in the handshake response, the key, the encrypted password.
+    Sha256,
+    /// The server refuses the password: ERR 1045.
+    Refused,
+}
+
+/// A connection the scripted server accepted, and its packets.
+@noncopy
+struct Peer {
+    stream: AsyncTcpStream;
+    reader: PacketReader;
+    sequence: u8;
+
+    /// Reads the client's next packet: false when it has closed the connection.
+    async fn read(borrow mut this) -> Result<bool, MySqlError> {
+        loop {
+            if (this.reader.next()?) {
+                this.sequence = this.reader.sequence;
+                return Ok(true);
+            }
+            let wanted = this.reader.wanted();
+            this.reader.reserve(wanted)?;
+            let room = this.reader.room();
+            let n = match (await this.stream.read(room)) {
+                Ok(n) => n,
+                Err(_) => { return Ok(false); }
+            };
+            if (n == 0) {
+                return Ok(false);
+            }
+            this.reader.filled(n);
+        }
+    }
+
+    /// Sends `payload` as the next packet of the exchange.
+    async fn send(borrow mut this, payload: Slice<u8>) -> Result<void, MySqlError> {
+        var out = Vector<u8>.create();
+        this.sequence = appendFrames(mut out, payload, this.sequence)!;
+        this.reader.expect(this.sequence);
+        match (await this.stream.write(out.view())) {
+            Ok() => { return Ok(); }
+            Err(e) => { return Err(MySqlError.Io(e)); }
+        }
+    }
+}
+
+/// Protocol::HandshakeV10 offering `plugin` with the nonce `AUTH_NONCE`.
+fn greeting(plugin: StringView) -> Vector<u8> {
+    let caps = 0xFFFFFFFFu32 & ~CLIENT_SSL;
+    let nonce = AUTH_NONCE.bytes();
+    var out = Vector<u8>.create();
+    out.push(10)!;
+    putNulTerminated(mut out, "8.4.3-scripted".bytes())!;
+    out.pushLE(7u32)!;
+    out.extend(nonce[0..8])!;
+    out.push(0)!;
+    out.pushLE(truncate<u16>(caps))!;
+    out.push(255)!;
+    out.pushLE(STATUS_AUTOCOMMIT)!;
+    out.pushLE(truncate<u16>(caps >> 16))!;
+    out.push(21)!;
+    out.resize(out.length + 10, 0)!;
+    out.extend(nonce[8..20])!;
+    out.push(0)!;
+    putNulTerminated(mut out, plugin.bytes())!;
+    return out;
+}
+
+/// The auth data of a HandshakeResponse41, after checking its user, database and plugin name.
+fn responseAuth(body: Slice<u8>, plugin: StringView, failure: borrow mut String) -> Vector<u8> {
+    var data = Vector<u8>.create();
+    let caps = body.readLE<u32>(0);
+    var at: usize = 32;
+    let user = match (readNulSpan(body, mut at)) {
+        Ok(span) => span,
+        Err(_) => {
+            complain(mut failure, "no user");
+            return data;
+        }
+    };
+    if (body[user.at..user.at + user.length] != "cee".bytes()) {
+        complain(mut failure, "wrong user");
+    }
+    let auth = match (readLenencSpan(body, mut at)) {
+        Ok(span) => span,
+        Err(_) => {
+            complain(mut failure, "no auth data");
+            return data;
+        }
+    };
+    data.extend(body[auth.at..auth.at + auth.length])!;
+    if (caps & CLIENT_CONNECT_WITH_DB != 0) {
+        let db = match (readNulSpan(body, mut at)) {
+            Ok(span) => span,
+            Err(_) => {
+                complain(mut failure, "no database");
+                return data;
+            }
+        };
+        if (body[db.at..db.at + db.length] != "ceetest".bytes()) {
+            complain(mut failure, "wrong database");
+        }
+    }
+    let name = match (readNulSpan(body, mut at)) {
+        Ok(span) => span,
+        Err(_) => {
+            complain(mut failure, "no plugin name");
+            return data;
+        }
+    };
+    if (body[name.at..name.at + name.length] != plugin.bytes()) {
+        complain(mut failure, "wrong plugin name");
+    }
+    return data;
+}
+
+/// The password in an RSA-OAEP answer, decrypted with the test key's private exponent and unmasked with `nonce`:
+/// what a MySQL server does with it. Null when it does not decode.
+fn decryptAnswer(cipher: Slice<u8>, nonce: Slice<u8>) -> Vector<u8>? {
+    let key = RsaKey.fromPem(KEY_PEM.bytes())! ?? { return null; };
+    let d = fromHex(KEY_PRIVATE);
+    var em = Vector<u8>.create();
+    em.resize(256, 0)!;
+    if (!key.power(cipher, d.view(), mut em.viewMut())!) {
+        return null;
+    }
+    if (em[0] != 0) {
+        return null;
+    }
+    var seed = Vector<u8>.create();
+    seed.extend(em[1..21])!;
+    mgf1Xor(em[21..], mut seed.viewMut());
+    var block = Vector<u8>.create();
+    block.extend(em[21..])!;
+    mgf1Xor(seed.view(), mut block.viewMut());
+    let label = Sha1.of([]);
+    if (block[0..20] != label[..]) {
+        return null;
+    }
+    var at: usize = 20;
+    while (at < block.length && block[at] == 0) {
+        at += 1;
+    }
+    if (at == block.length || block[at] != 1) {
+        return null;
+    }
+    var password = Vector<u8>.create();
+    for (i in at + 1..block.length) {
+        password.push(block[i] ^ nonce[(i - at - 1) % nonce.length])!;
+    }
+    return password;
+}
+
+fn isPassword(cipher: Slice<u8>, nonce: Slice<u8>) -> bool {
+    let plain = decryptAnswer(cipher, nonce) ?? { return false; };
+    return plain.length == PASSWORD.length + 1 && plain[0..PASSWORD.length] == PASSWORD.bytes() &&
+        plain[PASSWORD.length] == 0;
+}
+
+/// Records the first thing the client got wrong.
+fn complain(failure: borrow mut String, what: StringView) {
+    if (failure.length == 0) {
+        failure.append(what)!;
+    }
+}
+
+fn okPacket() -> Vector<u8> {
+    let ok = [0u8, 0, 0, 2, 0, 0, 0];
+    var out = Vector<u8>.create();
+    out.extend(ok[..])!;
+    return out;
+}
+
+/// Plays `script` with one client; `failure` names the first thing the client got wrong, or stays empty.
+async fn serve(listener: borrow AsyncTcpListener, script: Script, failure: borrow mut String) -> Result<void, MySqlError> {
+    let stream = match (await listener.accept()) {
+        Ok(s) => s,
+        Err(e) => { return Err(MySqlError.Io(e)); }
+    };
+    var peer = Peer { stream: stream, reader: PacketReader.create(512)!, sequence: 0 };
+    let nonce = AUTH_NONCE.bytes();
+    let first = match (script) {
+        Script.Switch => "mysql_native_password",
+        Script.Sha256 => "sha256_password",
+        _ => "caching_sha2_password",
+    };
+    let hello = greeting(first);
+    await peer.send(hello.view())?;
+    if (!await peer.read()?) {
+        complain(mut failure, "no handshake response");
+        return Ok();
+    }
+    let auth = responseAuth(peer.reader.body(), first, mut failure);
+    if (failure.length > 0) {
+        return Ok();
+    }
+    match (script) {
+        Script.Switch => {
+            let native = nativePasswordScramble(PASSWORD.bytes(), nonce);
+            if (auth.view() != native[..]) {
+                complain(mut failure, "wrong native scramble");
+                return Ok();
+            }
+            var request = Vector<u8>.create();
+            request.push(0xFE)!;
+            putNulTerminated(mut request, "caching_sha2_password".bytes())!;
+            putNulTerminated(mut request, SWITCH_NONCE.bytes())!;
+            await peer.send(request.view())?;
+            if (!await peer.read()?) {
+                complain(mut failure, "no answer to the switch");
+                return Ok();
+            }
+            let expected = cachingSha2Scramble(PASSWORD.bytes(), SWITCH_NONCE.bytes());
+            if (peer.reader.body() != expected[..]) {
+                complain(mut failure, "wrong scramble for the switch's nonce");
+                return Ok();
+            }
+            await peer.send([1u8, 3][..])?;
+        }
+        Script.Sha256 => {
+            if (auth.view() != [1u8][..]) {
+                complain(mut failure, "sha256_password should ask for the key");
+                return Ok();
+            }
+            var key = Vector<u8>.create();
+            key.push(1)!;
+            key.extend(KEY_PEM.bytes())!;
+            await peer.send(key.view())?;
+            if (!await peer.read()? || !isPassword(peer.reader.body(), nonce)) {
+                complain(mut failure, "sha256_password: not the encrypted password");
+                return Ok();
+            }
+        }
+        Script.Refused => {
+            var error = Vector<u8>.create();
+            error.push(0xFF)!;
+            error.pushLE(1045u16)!;
+            error.extend("#28000Access denied for user 'cee'@'localhost' (using password: YES)".bytes())!;
+            await peer.send(error.view())?;
+            return Ok();
+        }
+        _ => {
+            let expected = cachingSha2Scramble(PASSWORD.bytes(), nonce);
+            if (auth.view() != expected[..]) {
+                complain(mut failure, "wrong caching_sha2 scramble");
+                return Ok();
+            }
+            match (script) {
+                Script.FastAuth => {
+                    await peer.send([1u8, 3][..])?;
+                }
+                _ => {
+                    await peer.send([1u8, 4][..])?;
+                    if (!await peer.read()?) {
+                        match (script) {
+                            Script.NoKey => {} // the client gave up, as it should
+                            _ => { complain(mut failure, "no answer to full authentication"); }
+                        }
+                        return Ok();
+                    }
+                    match (script) {
+                        Script.NoKey => {
+                            complain(mut failure, "sent something without TLS or a key");
+                            return Ok();
+                        }
+                        Script.FetchKey => {
+                            if (peer.reader.body() != [2u8][..]) {
+                                complain(mut failure, "did not ask for the key");
+                                return Ok();
+                            }
+                            var key = Vector<u8>.create();
+                            key.push(1)!;
+                            key.extend(KEY_PEM.bytes())!;
+                            await peer.send(key.view())?;
+                            if (!await peer.read()?) {
+                                complain(mut failure, "no password after the key");
+                                return Ok();
+                            }
+                        }
+                        _ => {}
+                    }
+                    if (!isPassword(peer.reader.body(), nonce)) {
+                        complain(mut failure, "not the encrypted password");
+                        return Ok();
+                    }
+                }
+            }
+        }
+    }
+    let ok = okPacket();
+    await peer.send(ok.view())?;
+    // The client ends the session with COM_QUIT, a new exchange.
+    peer.reader.expect(0);
+    if (!await peer.read()? || peer.reader.body() != [COM_QUIT][..]) {
+        complain(mut failure, "no COM_QUIT");
+    }
+    return Ok();
+}
+
+async fn login(config: borrow MySqlConfig) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(config)?;
+    await connection.close()?;
+    return Ok();
+}
+
+/// What a scripted exchange came to: the server's complaint (empty when the client did everything right), and the
+/// client's error, as text and as a server error's code.
+struct Outcome {
+    failure: String;
+    client: String;
+    code: u16;
+}
+
+async fn exchange(script: Script, config: borrow mut MySqlConfig, outcome: borrow mut Outcome) -> Result<void, MySqlError> {
+    let listener = match (AsyncTcpListener.bind("127.0.0.1", 0)) {
+        Ok(l) => l,
+        Err(_) => { return Err(MySqlError.Config); }
+    };
+    let port = match (listener.port()) {
+        Ok(p) => p,
+        Err(_) => { return Err(MySqlError.Config); }
+    };
+    config.setPort(port);
+    var failure = String.create();
+    var client = String.create();
+    var code: u16 = 0;
+    await Async.scope(MySqlError.OutOfMemory, (s) => {
+        s.spawn(async () => {
+            match (await serve(listener, script, mut failure)) {
+                Ok() => {}
+                Err(_) => { complain(mut failure, "the server's side failed"); }
+            }
+            return Ok();
+        });
+        s.spawn(async () => {
+            match (await login(config)) {
+                Ok() => {}
+                Err(e) => {
+                    allocated(MySqlErrors.write(e, mut client))?;
+                    code = MySqlErrors.code(e);
+                }
+            }
+            return Ok();
+        });
+    })?;
+    outcome.failure = failure;
+    outcome.client = client;
+    outcome.code = code;
+    return Ok();
+}
+
+fn play(script: Script, config: borrow mut MySqlConfig) -> Result<Outcome, TestFailure> {
+    var outcome = Outcome { failure: String.create(), client: String.create(), code: 0 };
+    match (Async.run(exchange(script, mut config, mut outcome))) {
+        Ok() => {}
+        Err(e) => {
+            var text = String.create();
+            MySqlErrors.write(e, mut text)!;
+            Check.fail(text.view())?;
+        }
+    }
+    return Ok(outcome);
+}
+
+fn scripted() -> MySqlConfig {
+    var config = MySqlConfig.create("127.0.0.1", "cee", PASSWORD, "ceetest")!;
+    config.sslMode(SslMode.Disable)!;
+    return config;
+}
+
+fn succeeds(script: Script, config: borrow mut MySqlConfig) -> Result<void, TestFailure> {
+    let outcome = play(script, mut config)?;
+    Check.equalText("", outcome.failure.view())?;
+    return Check.equalText("", outcome.client.view());
+}
+
+@test
+fn cachingSha2FastAuthentication() -> Result<void, TestFailure> {
+    var config = scripted();
+    return succeeds(Script.FastAuth, mut config);
+}
+
+@test
+fn cachingSha2FetchesTheKey() -> Result<void, TestFailure> {
+    var config = scripted();
+    config.getServerPublicKey(true);
+    return succeeds(Script.FetchKey, mut config);
+}
+
+@test
+fn cachingSha2UsesAConfiguredKey() -> Result<void, TestFailure> {
+    var config = scripted();
+    config.serverPublicKey(KEY_PEM.bytes())!;
+    return succeeds(Script.ConfiguredKey, mut config);
+}
+
+@test
+fn cachingSha2NeverSendsThePasswordInTheClear() -> Result<void, TestFailure> {
+    var config = scripted();
+    let outcome = play(Script.NoKey, mut config)?;
+    Check.equalText("", outcome.failure.view())?;
+    var expected = String.create();
+    MySqlErrors.write(MySqlError.InsecureAuthentication, mut expected)!;
+    return Check.equalText(expected.view(), outcome.client.view());
+}
+
+@test
+fn switchesPlugins() -> Result<void, TestFailure> {
+    var config = scripted();
+    return succeeds(Script.Switch, mut config);
+}
+
+@test
+fn sha256PasswordWithTheServersKey() -> Result<void, TestFailure> {
+    var config = scripted();
+    config.getServerPublicKey(true);
+    return succeeds(Script.Sha256, mut config);
+}
+
+@test
+fn refusedLogin() -> Result<void, TestFailure> {
+    var config = scripted();
+    let outcome = play(Script.Refused, mut config)?;
+    Check.equalText("", outcome.failure.view())?;
+    return Check.equalU64(1045, outcome.code as u64);
+}

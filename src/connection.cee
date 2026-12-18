@@ -1,0 +1,1108 @@
+import ceetls_tls.TlsStream;
+
+/// The socket under a connection. `Detached` stands in while TLS takes the plain socket over.
+enum Transport {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+    Detached,
+}
+
+/// How much is read from the socket at a time, and the input buffer's starting size.
+const READ_CHUNK: usize = 32 * 1024;
+
+/// The client's name and version, sent as connection attributes.
+const CLIENT_NAME: StringView = "ceesafe-mysql";
+const CLIENT_VERSION: StringView = "0.1.0";
+
+/// Server errors after which a cached statement is gone or stale: an unknown statement handler (1243), and a
+/// statement the server gave up re-preparing (1615).
+const ER_UNKNOWN_STMT_HANDLER: u16 = 1243;
+const ER_NEED_REPREPARE: u16 = 1615;
+
+/// Where an authentication exchange is.
+struct AuthState {
+    /// The plugin the server last asked for: `PLUGIN_…`.
+    plugin: u8;
+    /// The plugin data (the nonce) it last sent.
+    nonce: [u8; 20];
+    nonceLength: usize;
+    /// The public key was asked for, and the next AuthMoreData holds it.
+    awaitingKey: bool;
+}
+
+const PLUGIN_NATIVE: u8 = 1;
+const PLUGIN_CACHING_SHA2: u8 = 2;
+const PLUGIN_SHA256: u8 = 3;
+const PLUGIN_CLEARTEXT: u8 = 4;
+const PLUGIN_OTHER: u8 = 0;
+
+fn pluginOf(name: Slice<u8>) -> u8 {
+    if (name == "mysql_native_password".bytes()) {
+        return PLUGIN_NATIVE;
+    }
+    if (name == "caching_sha2_password".bytes()) {
+        return PLUGIN_CACHING_SHA2;
+    }
+    if (name == "sha256_password".bytes()) {
+        return PLUGIN_SHA256;
+    }
+    if (name == "mysql_clear_password".bytes()) {
+        return PLUGIN_CLEARTEXT;
+    }
+    return PLUGIN_OTHER;
+}
+
+fn pluginName(plugin: u8) -> StringView {
+    if (plugin == PLUGIN_CACHING_SHA2) {
+        return "caching_sha2_password";
+    }
+    if (plugin == PLUGIN_SHA256) {
+        return "sha256_password";
+    }
+    if (plugin == PLUGIN_CLEARTEXT) {
+        return "mysql_clear_password";
+    }
+    return "mysql_native_password";
+}
+
+/// A prepared statement the connection keeps.
+@noncopy
+struct CachedStatement {
+    sql: Vector<u8>;
+    id: u32;
+    parameters: u16;
+    /// When it was last used, for evicting the least recently used.
+    used: u64;
+}
+
+/// One session with a MySQL or MariaDB server, over the client/server protocol 4.1.
+///
+/// - **Statements with values** (`query`, `queryAll`, `execute`) are prepared once and executed in the binary
+///   protocol: values travel apart from the SQL (`MySqlParams`), typed, never spliced into it. Prepared statements
+///   are cached per connection, the least recently used closed past the limit.
+/// - **Text queries** (`simpleQuery`, `simpleQueryAll`, `batch`) go as COM_QUERY, several statements at once if
+///   need be: for SQL with no values, such as a migration script or `SET`.
+/// - **One exchange at a time.** Every operation takes `borrow mut this`. If one is cancelled or fails partway, the
+///   rest of the server's reply is unread, so the connection reports `Broken` from then on and should be dropped.
+/// - **Authentication:** `mysql_native_password`, `caching_sha2_password` (its fast path, and its full path over
+///   TLS or with the server's RSA key), `sha256_password`, and `mysql_clear_password` (over TLS, when allowed).
+@noncopy
+public struct MySqlConnection {
+    private transport: Transport;
+    private reader: PacketReader;
+    /// A packet's payload being built, then framed into `output` and sent.
+    private payload: Vector<u8>;
+    private output: Vector<u8>;
+    /// The sequence number of the next packet sent.
+    private sequence: u8;
+    /// A command was sent and its reply has not been read to the end.
+    private busy: bool;
+    /// The capabilities both sides have.
+    private capabilities: u32;
+    /// The server's status flags, from its last OK or EOF packet.
+    private status: u16;
+    private last: MySqlOutcome;
+    private version: String;
+    private threadId: u32;
+    private statements: Vector<CachedStatement>;
+    private statementLimit: usize;
+    private tick: u64;
+    /// Statements to close (COM_STMT_CLOSE, which has no reply) before the next command.
+    private closing: Vector<u32>;
+
+    /// Connects, negotiates TLS as `config`'s mode says, and authenticates, within the configuration's connect
+    /// timeout. Every address the host resolves to is tried in order.
+    public async fn connect(config: borrow MySqlConfig) -> Result<MySqlConnection, MySqlError> {
+        let millis = config.timeout();
+        if (millis == 0) {
+            return await MySqlConnection.connectNow(config);
+        }
+        return await Async.timeout(millis, MySqlError.Timeout, async () => await MySqlConnection.connectNow(config));
+    }
+
+    async fn connectNow(config: borrow MySqlConfig) -> Result<MySqlConnection, MySqlError> {
+        let addresses = match (await AsyncDns.resolve(config.host(), config.port())) {
+            Ok(a) => a,
+            Err(e) => { return Err(MySqlError.Io(e)); }
+        };
+        var failure = MySqlError.Closed;
+        for (address in addresses.view()) {
+            match (await AsyncTcpStream.connectTo(address)) {
+                Ok(tcp) => {
+                    match (tcp.setNoDelay(true)) {
+                        Ok() => {}
+                        Err(_) => {}
+                    }
+                    var connection = MySqlConnection.over(Transport.Plain(tcp), config.statements())?;
+                    await connection.handshake(config)?;
+                    return Ok(connection);
+                }
+                Err(e) => { failure = MySqlError.Io(e); }
+            }
+        }
+        return Err(failure);
+    }
+
+    fn over(transport: Transport, statements: usize) -> Result<MySqlConnection, MySqlError> {
+        let reader = match (PacketReader.create(READ_CHUNK)) {
+            Ok(r) => r,
+            Err(_) => { return Err(MySqlError.OutOfMemory); }
+        };
+        return Ok(MySqlConnection {
+            transport: transport,
+            reader: reader,
+            payload: Vector<u8>.create(),
+            output: Vector<u8>.create(),
+            sequence: 0,
+            busy: true, // until authentication ends
+            capabilities: 0,
+            status: 0,
+            last: MySqlOutcome.none(),
+            version: String.create(),
+            threadId: 0,
+            statements: Vector<CachedStatement>.create(),
+            statementLimit: statements,
+            tick: 0,
+            closing: Vector<u32>.create(),
+        });
+    }
+
+    // ---- Sending ----
+
+    /// Frames the payload as the next packet(s) into the output.
+    fn frame(borrow mut this) -> Result<void, MySqlError> {
+        if (this.payload.length > MAX_PACKET) {
+            return Err(MySqlError.TooLarge);
+        }
+        let payload = this.payload.view();
+        this.sequence = match (appendFrames(mut this.output, payload, this.sequence)) {
+            Ok(s) => s,
+            Err(_) => { return Err(MySqlError.OutOfMemory); }
+        };
+        return Ok();
+    }
+
+    /// Sends everything in the output.
+    async fn send(borrow mut this) -> Result<void, MySqlError> {
+        let out = this.output.view();
+        match (borrow mut this.transport) {
+            Transport.Plain(s) => {
+                match (await s.write(out)) {
+                    Ok() => {}
+                    Err(e) => { return Err(MySqlError.Io(e)); }
+                }
+            }
+            Transport.Secure(s) => {
+                match (await s.write(out)) {
+                    Ok() => {}
+                    Err(e) => { return Err(MySqlError.Tls(e)); }
+                }
+            }
+            Transport.Detached => { return Err(MySqlError.Broken); }
+        }
+        this.output.clear();
+        return Ok();
+    }
+
+    /// Starts a command: the statements waiting to be closed first, each its own command with no reply, then the
+    /// command's first byte in the payload. The server's reply is numbered from 1.
+    fn command(borrow mut this, kind: u8) -> Result<void, MySqlError> {
+        if (this.busy) {
+            return Err(MySqlError.Broken);
+        }
+        this.output.clear();
+        loop {
+            let id = match (this.closing.pop()) {
+                Some(i) => i,
+                null => { break; }
+            };
+            this.payload.clear();
+            allocated(this.payload.pushLE(COM_STMT_CLOSE))?;
+            allocated(this.payload.pushLE(id))?;
+            this.sequence = 0;
+            this.frame()?;
+        }
+        this.payload.clear();
+        this.sequence = 0;
+        this.reader.expect(1);
+        return allocated(this.payload.pushLE(kind));
+    }
+
+    /// Frames the command started by `command` and sends it; the connection is busy until its reply is read.
+    async fn dispatch(borrow mut this) -> Result<void, MySqlError> {
+        this.frame()?;
+        this.busy = true;
+        return await this.send();
+    }
+
+    // ---- Receiving ----
+
+    /// Reads the next packet; its body is `this.reader.body()` until the next `receive`.
+    async fn receive(borrow mut this) -> Result<void, MySqlError> {
+        loop {
+            if (this.reader.next()?) {
+                if (this.reader.body().length == 0) {
+                    return Err(MySqlError.Protocol); // no reply is empty
+                }
+                return Ok();
+            }
+            let wanted = this.reader.wanted();
+            this.reader.reserve(wanted)?;
+            let room = this.reader.room();
+            var n: usize = 0;
+            match (borrow mut this.transport) {
+                Transport.Plain(s) => {
+                    match (await s.read(room)) {
+                        Ok(got) => { n = got; }
+                        Err(e) => { return Err(MySqlError.Io(e)); }
+                    }
+                }
+                Transport.Secure(s) => {
+                    match (await s.read(room)) {
+                        Ok(got) => { n = got; }
+                        Err(e) => { return Err(MySqlError.Tls(e)); }
+                    }
+                }
+                Transport.Detached => { return Err(MySqlError.Broken); }
+            }
+            if (n == 0) {
+                return Err(MySqlError.Closed);
+            }
+            this.reader.filled(n);
+        }
+    }
+
+    /// The first byte of the packet `receive` read last.
+    fn header(borrow this) -> u8 => this.reader.body()[0];
+
+    /// The ERR packet just read, as an error. The exchange is over, so the connection is usable again.
+    fn serverError(borrow mut this) -> MySqlError {
+        this.busy = false;
+        match (readServerError(this.reader.body())) {
+            Ok(e) => { return MySqlError.Server(e); }
+            Err(e) => { return e; }
+        }
+    }
+
+    /// Reads an OK packet's body (0x00 or, ending rows, 0xFE first): affected rows, last insert id, status, warnings.
+    fn okPacket(borrow mut this) -> Result<MySqlOutcome, MySqlError> {
+        let body = this.reader.body();
+        var at: usize = 1;
+        let affected = readLenenc(body, mut at)?;
+        let insertId = readLenenc(body, mut at)?;
+        var outcome = MySqlOutcome { affectedRows: affected, lastInsertId: insertId, warnings: 0, status: 0 };
+        if (body.length >= at + 4) {
+            outcome.status = body.readLE<u16>(at);
+            outcome.warnings = body.readLE<u16>(at + 2);
+        } else if (body.length >= at + 2) {
+            outcome.status = body.readLE<u16>(at);
+        }
+        this.status = outcome.status;
+        return Ok(outcome);
+    }
+
+    /// Whether the packet just read ends a result set's columns or rows: an EOF packet, or with CLIENT_DEPRECATE_EOF
+    /// an OK packet with 0xFE first. A row may start with 0xFE too, but is then at least 9 bytes, or 16 MiB.
+    fn isEnd(borrow this) -> bool {
+        let body = this.reader.body();
+        if (body[0] != 0xFE) {
+            return false;
+        }
+        if (this.capabilities & CLIENT_DEPRECATE_EOF != 0) {
+            return body.length < MAX_FRAME;
+        }
+        return body.length < 9;
+    }
+
+    /// Reads an EOF packet's warnings and status.
+    fn eofPacket(borrow mut this) -> MySqlOutcome {
+        let body = this.reader.body();
+        var outcome = MySqlOutcome.none();
+        if (body.length >= 5) {
+            outcome.warnings = body.readLE<u16>(1);
+            outcome.status = body.readLE<u16>(3);
+            this.status = outcome.status;
+        }
+        return outcome;
+    }
+
+    /// Reads a command's results to the end: OK packets and result sets, as long as the server says more follow.
+    /// The first `keep` result sets are added to `sets` (an OK as one with no columns), the rest read and dropped.
+    /// Gives the last statement's outcome. An ERR ends the reply, and is the error.
+    async fn results(
+        borrow mut this,
+        binary: bool,
+        sets: borrow mut Vector<MySqlRows>,
+        keep: usize,
+    ) -> Result<MySqlOutcome, MySqlError> {
+        var kept: usize = 0;
+        loop {
+            await this.receive()?;
+            let first = this.header();
+            var outcome = MySqlOutcome.none();
+            var rows = MySqlRows.create();
+            rows.setBinary(binary);
+            let wanted = kept < keep;
+            if (first == 0x00) {
+                outcome = this.okPacket()?;
+            } else if (first == 0xFF) {
+                return Err(this.serverError());
+            } else if (first == 0xFB) {
+                return Err(MySqlError.Protocol); // LOCAL INFILE, which this client never asks for
+            } else {
+                var at: usize = 0;
+                let count = readLenenc(this.reader.body(), mut at)?;
+                if (count == 0 || count > 4096) {
+                    return Err(MySqlError.Protocol);
+                }
+                for (i in 0..count) {
+                    await this.receive()?;
+                    if (wanted) {
+                        rows.addColumn(this.reader.body())?;
+                    }
+                }
+                if (this.capabilities & CLIENT_DEPRECATE_EOF == 0) {
+                    await this.receive()?;
+                    if (!this.isEnd()) {
+                        return Err(MySqlError.Protocol);
+                    }
+                }
+                loop {
+                    await this.receive()?;
+                    let kind = this.header();
+                    if (kind == 0xFF) {
+                        return Err(this.serverError());
+                    }
+                    if (this.isEnd()) {
+                        if (this.capabilities & CLIENT_DEPRECATE_EOF != 0) {
+                            outcome = this.okPacket()?;
+                        } else {
+                            outcome = this.eofPacket();
+                        }
+                        break;
+                    }
+                    if (wanted) {
+                        if (binary) {
+                            rows.addBinaryRow(this.reader.body())?;
+                        } else {
+                            rows.addTextRow(this.reader.body())?;
+                        }
+                    }
+                }
+            }
+            this.last = outcome;
+            if (wanted) {
+                rows.setOutcome(outcome);
+                allocated(sets.push(rows))?;
+                kept += 1;
+            }
+            if (outcome.status & STATUS_MORE_RESULTS_EXISTS == 0) {
+                this.busy = false;
+                return Ok(outcome);
+            }
+        }
+    }
+
+    /// Reads a reply that is one OK packet, or an ERR.
+    async fn expectOk(borrow mut this) -> Result<MySqlOutcome, MySqlError> {
+        await this.receive()?;
+        let first = this.header();
+        if (first == 0xFF) {
+            return Err(this.serverError());
+        }
+        if (first != 0x00) {
+            return Err(MySqlError.Protocol);
+        }
+        let outcome = this.okPacket()?;
+        this.last = outcome;
+        this.busy = false;
+        return Ok(outcome);
+    }
+
+    // ---- Handshake and authentication ----
+
+    async fn handshake(borrow mut this, config: borrow MySqlConfig) -> Result<void, MySqlError> {
+        this.reader.expect(0);
+        await this.receive()?;
+        if (this.header() == 0xFF) {
+            return Err(this.serverError()); // too many connections, a blocked host, …
+        }
+        // Protocol::HandshakeV10.
+        let body = this.reader.body();
+        if (body[0] != 10) {
+            return Err(MySqlError.Protocol);
+        }
+        var at: usize = 1;
+        let versionSpan = readNulSpan(body, mut at)?;
+        if (body.length < at + 13) {
+            return Err(MySqlError.Protocol);
+        }
+        var versionText = StringView.fromUtf8(body[versionSpan.at..versionSpan.at + versionSpan.length]) ?? "";
+        if (versionText.startsWith("5.5.5-") && versionText.contains("MariaDB")) {
+            versionText = versionText[6..]; // the prefix MariaDB adds for clients that compare versions with 5.5
+        }
+        allocated(this.version.append(versionText))?;
+        this.threadId = body.readLE<u32>(at);
+        var nonce = [0u8; 20];
+        nonce[0..8].copyFrom(body[at + 4..at + 12]);
+        var serverCaps = body.readLE<u16>(at + 13) as u32;
+        at += 15;
+        var dataLength: usize = 0;
+        if (body.length >= at + 16) {
+            // charset (1), status (2), the capabilities' upper half (2), the plugin data's length (1), reserved (10)
+            this.status = body.readLE<u16>(at + 1);
+            serverCaps = serverCaps | ((body.readLE<u16>(at + 3) as u32) << 16);
+            dataLength = body[at + 5] as usize;
+            at += 16;
+        } else {
+            at = body.length;
+        }
+        var nonceLength: usize = 8;
+        if (serverCaps & CLIENT_SECURE_CONNECTION != 0 && at < body.length) {
+            // The rest of the nonce: max(13, length - 8) bytes, the last a NUL.
+            let rest = (if (dataLength > 8) dataLength - 8 else 13).max(13);
+            let end = (at + rest).min(body.length);
+            let part = nonceOf(body[at..end]);
+            let take = part.length.min(12);
+            nonce[8..8 + take].copyFrom(part[0..take]);
+            nonceLength = 8 + take;
+            at = end;
+        }
+        var plugin = PLUGIN_NATIVE;
+        if (serverCaps & CLIENT_PLUGIN_AUTH != 0 && at < body.length) {
+            var nameEnd = body.length;
+            match (body[at..].indexOfByte(0)) {
+                Some(e) => { nameEnd = at + e; }
+                null => {}
+            }
+            plugin = pluginOf(body[at..nameEnd]);
+            if (plugin == PLUGIN_OTHER) {
+                plugin = PLUGIN_NATIVE; // answer as native; the server switches if the account needs another
+            }
+        }
+        if (serverCaps & CLIENT_PROTOCOL_41 == 0 || serverCaps & CLIENT_SECURE_CONNECTION == 0) {
+            return Err(MySqlError.UnsupportedAuthentication); // a server older than 4.1
+        }
+
+        var caps = CLIENT_LONG_PASSWORD | CLIENT_LONG_FLAG | CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS |
+            CLIENT_SECURE_CONNECTION | CLIENT_MULTI_RESULTS | CLIENT_PS_MULTI_RESULTS | CLIENT_PLUGIN_AUTH |
+            CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA | CLIENT_CONNECT_ATTRS | CLIENT_DEPRECATE_EOF;
+        if (config.allowsMultiStatements()) {
+            caps = caps | CLIENT_MULTI_STATEMENTS;
+        }
+        if (config.countsFoundRows()) {
+            caps = caps | CLIENT_FOUND_ROWS;
+        }
+        if (config.database().length > 0) {
+            caps = caps | CLIENT_CONNECT_WITH_DB;
+        }
+        let wantsTls = match (config.mode()) {
+            SslMode.Disable => false,
+            _ => true,
+        };
+        if (wantsTls) {
+            if (serverCaps & CLIENT_SSL != 0) {
+                caps = caps | CLIENT_SSL;
+            } else {
+                match (config.mode()) {
+                    SslMode.Prefer => {}
+                    _ => { return Err(MySqlError.TlsRefused); }
+                }
+            }
+        }
+        caps = caps & (serverCaps | CLIENT_LONG_FLAG | CLIENT_CONNECT_ATTRS);
+        caps = caps & ~CLIENT_LOCAL_FILES;
+        if (serverCaps & CLIENT_CONNECT_ATTRS == 0) {
+            caps = caps & ~CLIENT_CONNECT_ATTRS;
+        }
+        this.capabilities = caps;
+        this.sequence = 1;
+
+        if (caps & CLIENT_SSL != 0) {
+            // Protocol::SSLRequest: the response's first 32 bytes, then the TLS handshake.
+            this.payload.clear();
+            this.responseHead()?;
+            this.frame()?;
+            await this.send()?;
+            await this.startTls(config)?;
+        }
+
+        var state = AuthState { plugin: plugin, nonce: nonce, nonceLength: nonceLength, awaitingKey: false };
+        // Protocol::HandshakeResponse41.
+        this.payload.clear();
+        this.responseHead()?;
+        allocated(putNulTerminated(mut this.payload, config.user().bytes()))?;
+        var answer = Vector<u8>.create();
+        this.firstAnswer(config, borrow state, mut answer)?;
+        if (caps & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA != 0) {
+            allocated(putLenencBytes(mut this.payload, answer.view()))?;
+        } else {
+            if (answer.length > 255) {
+                return Err(MySqlError.TooLarge);
+            }
+            allocated(this.payload.pushLE(truncate<u8>(answer.length)))?;
+            allocated(this.payload.extend(answer.view()))?;
+        }
+        if (caps & CLIENT_CONNECT_WITH_DB != 0) {
+            allocated(putNulTerminated(mut this.payload, config.database().bytes()))?;
+        }
+        allocated(putNulTerminated(mut this.payload, pluginName(state.plugin).bytes()))?;
+        if (caps & CLIENT_CONNECT_ATTRS != 0) {
+            var attributes = Vector<u8>.create();
+            allocated(putLenencBytes(mut attributes, "_client_name".bytes()))?;
+            allocated(putLenencBytes(mut attributes, CLIENT_NAME.bytes()))?;
+            allocated(putLenencBytes(mut attributes, "_client_version".bytes()))?;
+            allocated(putLenencBytes(mut attributes, CLIENT_VERSION.bytes()))?;
+            if (config.appName().length > 0) {
+                allocated(putLenencBytes(mut attributes, "program_name".bytes()))?;
+                allocated(putLenencBytes(mut attributes, config.appName().bytes()))?;
+            }
+            allocated(putLenencBytes(mut this.payload, attributes.view()))?;
+        }
+        this.frame()?;
+        this.reader.expect(this.sequence);
+        await this.send()?;
+        await this.authenticate(config, mut state)?;
+        this.busy = false;
+        if (config.collationText().length > 0) {
+            let name = config.collationText();
+            var sql = String.create();
+            allocated(sql.format($"SET NAMES utf8mb4 COLLATE {name}"))?;
+            let _ = await this.batch(sql.view())?;
+        }
+        return Ok();
+    }
+
+    /// The first 32 bytes of the handshake response, which are also the SSL request: capabilities, the largest
+    /// packet, the collation, 23 zeros.
+    fn responseHead(borrow mut this) -> Result<void, MySqlError> {
+        allocated(this.payload.pushLE(this.capabilities))?;
+        allocated(this.payload.pushLE(0x40000000u32))?;
+        allocated(this.payload.pushLE(COLLATION_UTF8MB4_GENERAL_CI))?;
+        return allocated(this.payload.resize(this.payload.length + 23, 0));
+    }
+
+    async fn startTls(borrow mut this, config: borrow MySqlConfig) -> Result<void, MySqlError> {
+        if (this.reader.pending() > 0) {
+            return Err(MySqlError.Protocol); // bytes before the TLS handshake would be unprotected data
+        }
+        let tlsConfig = match (config.tls()) {
+            Some(t) => t,
+            null => { return Err(MySqlError.Config); }
+        };
+        // VERIFY_CA checks the chain but not the name, so no name is given to check.
+        let name = match (config.mode()) {
+            SslMode.VerifyCa => "",
+            _ => config.host(),
+        };
+        let plain = replace(mut this.transport, Transport.Detached);
+        match (plain) {
+            Transport.Plain(tcp) => {
+                match (await TlsStream.connect(tcp, tlsConfig, name)) {
+                    Ok(session) => { this.transport = Transport.Secure(session); }
+                    Err(e) => { return Err(MySqlError.Tls(e)); }
+                }
+            }
+            _ => { return Err(MySqlError.Protocol); }
+        }
+        return Ok();
+    }
+
+    /// The answer to the server's first request for `state.plugin`.
+    fn firstAnswer(
+        borrow this,
+        config: borrow MySqlConfig,
+        state: borrow AuthState,
+        answer: borrow mut Vector<u8>,
+    ) -> Result<void, MySqlError> {
+        answer.clear();
+        let password = config.password().bytes();
+        let nonce = state.nonce[0..state.nonceLength];
+        if (state.plugin == PLUGIN_NATIVE) {
+            if (password.length > 0) {
+                let scramble = nativePasswordScramble(password, nonce);
+                allocated(answer.extend(scramble[..]))?;
+            }
+            return Ok();
+        }
+        if (state.plugin == PLUGIN_CACHING_SHA2) {
+            if (password.length > 0) {
+                let scramble = cachingSha2Scramble(password, nonce);
+                allocated(answer.extend(scramble[..]))?;
+            }
+            return Ok();
+        }
+        if (state.plugin == PLUGIN_SHA256) {
+            if (password.length == 0) {
+                return allocated(answer.pushLE(0u8));
+            }
+            if (this.isTls()) {
+                return allocated(putNulTerminated(answer, password));
+            }
+            if (config.publicKey().length > 0) {
+                return this.encryptPassword(config.publicKey(), password, nonce, answer);
+            }
+            if (config.mayFetchPublicKey()) {
+                return allocated(answer.pushLE(1u8)); // asks for the key
+            }
+            return Err(MySqlError.InsecureAuthentication);
+        }
+        if (state.plugin == PLUGIN_CLEARTEXT) {
+            if (!this.isTls() || !config.mayUseCleartext()) {
+                return Err(MySqlError.UnsupportedAuthentication);
+            }
+            return allocated(putNulTerminated(answer, password));
+        }
+        return Err(MySqlError.UnsupportedAuthentication);
+    }
+
+    /// The password, obfuscated with the nonce, encrypted to the server's RSA key in PEM.
+    fn encryptPassword(
+        borrow this,
+        pem: Slice<u8>,
+        password: Slice<u8>,
+        nonce: Slice<u8>,
+        answer: borrow mut Vector<u8>,
+    ) -> Result<void, MySqlError> {
+        let key = match (RsaKey.fromPem(pem)) {
+            Ok(Some(k)) => k,
+            Ok(null) => { return Err(MySqlError.Protocol); }
+            Err(_) => { return Err(MySqlError.OutOfMemory); }
+        };
+        var message = Vector<u8>.create();
+        allocated(obfuscatedPassword(password, nonce, mut message))?;
+        var seed = [0u8; 20];
+        match (Random.fill(mut seed[..])) {
+            Ok() => {}
+            Err(_) => { return Err(MySqlError.InsecureAuthentication); }
+        }
+        match (key.encryptOaep(message.view(), seed[..], answer)) {
+            Ok(true) => { return Ok(); }
+            Ok(false) => { return Err(MySqlError.TooLarge); } // a password longer than the key can carry
+            Err(_) => { return Err(MySqlError.OutOfMemory); }
+        }
+    }
+
+    /// Answers the server until it accepts (OK) or refuses (ERR): auth switches and the plugins' further exchanges.
+    async fn authenticate(
+        borrow mut this,
+        config: borrow MySqlConfig,
+        state: borrow mut AuthState,
+    ) -> Result<void, MySqlError> {
+        var answer = Vector<u8>.create();
+        loop {
+            await this.receive()?;
+            let first = this.header();
+            if (first == 0x00) {
+                let _ = this.okPacket()?;
+                return Ok();
+            }
+            if (first == 0xFF) {
+                return Err(this.serverError());
+            }
+            if (first == 0xFE) {
+                // Protocol::AuthSwitchRequest: the plugin's name, then its data. A lone 0xFE asks for the pre-4.1
+                // password hash, which is long broken.
+                let body = this.reader.body();
+                if (body.length < 2) {
+                    return Err(MySqlError.UnsupportedAuthentication);
+                }
+                var at: usize = 1;
+                let name = readNulSpan(body, mut at)?;
+                state.plugin = pluginOf(body[name.at..name.at + name.length]);
+                let data = nonceOf(body[at..]);
+                state.nonce = [0u8; 20];
+                state.nonce[0..data.length].copyFrom(data);
+                state.nonceLength = data.length;
+                state.awaitingKey = false;
+                this.firstAnswer(config, state, mut answer)?;
+                await this.reply(answer.view())?;
+                continue;
+            }
+            if (first == 0x01) {
+                // Protocol::AuthMoreData: the plugin's own exchange.
+                let body = this.reader.body();
+                let nonce = state.nonce[0..state.nonceLength];
+                let password = config.password().bytes();
+                if (state.plugin == PLUGIN_CACHING_SHA2 && !state.awaitingKey) {
+                    if (body.length != 2) {
+                        return Err(MySqlError.Protocol);
+                    }
+                    if (body[1] == 3) {
+                        continue; // fast authentication: the OK follows
+                    }
+                    if (body[1] != 4) {
+                        return Err(MySqlError.Protocol);
+                    }
+                    // Full authentication: the whole password, over TLS or encrypted to the server's key.
+                    answer.clear();
+                    if (this.isTls()) {
+                        allocated(putNulTerminated(mut answer, password))?;
+                    } else if (config.publicKey().length > 0) {
+                        this.encryptPassword(config.publicKey(), password, nonce, mut answer)?;
+                    } else if (config.mayFetchPublicKey()) {
+                        allocated(answer.pushLE(2u8))?; // asks for the key
+                        state.awaitingKey = true;
+                    } else {
+                        return Err(MySqlError.InsecureAuthentication);
+                    }
+                    await this.reply(answer.view())?;
+                    continue;
+                }
+                if (state.plugin == PLUGIN_SHA256 || (state.plugin == PLUGIN_CACHING_SHA2 && state.awaitingKey)) {
+                    // The server's public key, in PEM.
+                    answer.clear();
+                    this.encryptPassword(body[1..], password, nonce, mut answer)?;
+                    state.awaitingKey = false;
+                    await this.reply(answer.view())?;
+                    continue;
+                }
+                return Err(MySqlError.Protocol);
+            }
+            return Err(MySqlError.Protocol);
+        }
+    }
+
+    /// Sends `answer` as the next packet of the authentication exchange.
+    async fn reply(borrow mut this, answer: Slice<u8>) -> Result<void, MySqlError> {
+        this.payload.clear();
+        allocated(this.payload.extend(answer))?;
+        this.sequence = this.reader.sequence;
+        this.frame()?;
+        this.reader.expect(this.sequence);
+        return await this.send();
+    }
+
+    // ---- Text queries ----
+
+    /// Runs `sql` as a text query (COM_QUERY) and gives its first result set (rows as text), reading and dropping any
+    /// that follow. For SQL with no values: values belong in `query`'s parameters.
+    public async fn simpleQuery(borrow mut this, sql: StringView) -> Result<MySqlRows, MySqlError> {
+        var sets = Vector<MySqlRows>.create();
+        await this.textQuery(sql, mut sets, 1)?;
+        return firstOf(mut sets);
+    }
+
+    /// Runs `sql`, which may hold several statements separated by `;`, as a text query, and gives every result set:
+    /// one for each statement, an empty one (with its outcome) for a statement that returns no rows. A statement
+    /// that fails ends the run, and is the error.
+    public async fn simpleQueryAll(borrow mut this, sql: StringView) -> Result<Vector<MySqlRows>, MySqlError> {
+        var sets = Vector<MySqlRows>.create();
+        await this.textQuery(sql, mut sets, MAX_PARAMETERS)?;
+        return Ok(sets);
+    }
+
+    /// Runs one or more `;`-separated statements as a text query, as a migration script or `SET` needs, dropping any
+    /// rows. Gives the last statement's outcome.
+    public async fn batch(borrow mut this, sql: StringView) -> Result<MySqlOutcome, MySqlError> {
+        var none = Vector<MySqlRows>.create();
+        return await this.textQuery(sql, mut none, 0);
+    }
+
+    async fn textQuery(
+        borrow mut this,
+        sql: StringView,
+        sets: borrow mut Vector<MySqlRows>,
+        keep: usize,
+    ) -> Result<MySqlOutcome, MySqlError> {
+        this.command(COM_QUERY)?;
+        allocated(this.payload.extend(sql.bytes()))?;
+        await this.dispatch()?;
+        return await this.results(false, sets, keep);
+    }
+
+    // ---- Prepared statements ----
+
+    /// Runs `sql`, with a `?` for each value in `params`, as a prepared statement, and gives its first result set
+    /// (rows in the binary protocol), reading and dropping any that follow, as a CALL's.
+    public async fn query(
+        borrow mut this,
+        sql: StringView,
+        params: borrow MySqlParams,
+    ) -> Result<MySqlRows, MySqlError> {
+        var sets = Vector<MySqlRows>.create();
+        await this.prepared(sql, params, mut sets, 1)?;
+        return firstOf(mut sets);
+    }
+
+    /// As `query`, giving every result set: a CALL's, and its final outcome as the last.
+    public async fn queryAll(
+        borrow mut this,
+        sql: StringView,
+        params: borrow MySqlParams,
+    ) -> Result<Vector<MySqlRows>, MySqlError> {
+        var sets = Vector<MySqlRows>.create();
+        await this.prepared(sql, params, mut sets, MAX_PARAMETERS)?;
+        return Ok(sets);
+    }
+
+    /// Runs `sql` with `params` as a prepared statement for its effect: gives the affected rows, the last insert id
+    /// and the warnings. Rows a SELECT returns are read and dropped.
+    public async fn execute(
+        borrow mut this,
+        sql: StringView,
+        params: borrow MySqlParams,
+    ) -> Result<MySqlOutcome, MySqlError> {
+        var none = Vector<MySqlRows>.create();
+        return await this.prepared(sql, params, mut none, 0);
+    }
+
+    async fn prepared(
+        borrow mut this,
+        sql: StringView,
+        params: borrow MySqlParams,
+        sets: borrow mut Vector<MySqlRows>,
+        keep: usize,
+    ) -> Result<MySqlOutcome, MySqlError> {
+        var index: usize? = null;
+        for (i in 0..this.statements.length) {
+            if (this.statements[i].sql.view() == sql.bytes()) {
+                index = Some(i);
+                break;
+            }
+        }
+        var id: u32 = 0;
+        var count: u16 = 0;
+        match (index) {
+            Some(i) => {
+                this.tick += 1;
+                this.statements[i].used = this.tick;
+                id = this.statements[i].id;
+                count = this.statements[i].parameters;
+            }
+            null => {
+                let (newId, newCount) = await this.prepare(sql)?;
+                id = newId;
+                count = newCount;
+                if (this.statementLimit > 0) {
+                    this.remember(sql, id, count)?;
+                }
+            }
+        }
+        if (params.count() != (count as usize)) {
+            if (this.statementLimit == 0) {
+                allocated(this.closing.push(id))?;
+            }
+            return Err(MySqlError.Parameters);
+        }
+        this.command(COM_STMT_EXECUTE)?;
+        allocated(this.payload.pushLE(id))?;
+        allocated(this.payload.pushLE(0u8))?;  // no cursor
+        allocated(this.payload.pushLE(1u32))?; // one iteration
+        if (count > 0) {
+            allocated(params.encode(mut this.payload))?;
+        }
+        await this.dispatch()?;
+        let outcome = await this.results(true, sets, keep);
+        if (this.statementLimit == 0) {
+            allocated(this.closing.push(id))?;
+        }
+        match (borrow outcome) {
+            Err(MySqlError.Server(e)) => {
+                if (e.code() == ER_UNKNOWN_STMT_HANDLER || e.code() == ER_NEED_REPREPARE) {
+                    this.forget(id);
+                }
+            }
+            _ => {}
+        }
+        return outcome;
+    }
+
+    /// Prepares `sql` (COM_STMT_PREPARE): gives the statement's id and its number of parameters.
+    async fn prepare(borrow mut this, sql: StringView) -> Result<(u32, u16), MySqlError> {
+        this.command(COM_STMT_PREPARE)?;
+        allocated(this.payload.extend(sql.bytes()))?;
+        await this.dispatch()?;
+        await this.receive()?;
+        let first = this.header();
+        if (first == 0xFF) {
+            return Err(this.serverError());
+        }
+        let body = this.reader.body();
+        if (first != 0x00 || body.length < 12) {
+            return Err(MySqlError.Protocol);
+        }
+        let id = body.readLE<u32>(1);
+        let columns = body.readLE<u16>(5);
+        let parameters = body.readLE<u16>(7);
+        // The parameters' and the columns' definitions, each list ended by an EOF without CLIENT_DEPRECATE_EOF.
+        let eof = this.capabilities & CLIENT_DEPRECATE_EOF == 0;
+        for (i in 0..parameters) {
+            await this.receive()?;
+        }
+        if (parameters > 0 && eof) {
+            await this.receive()?;
+        }
+        for (i in 0..columns) {
+            await this.receive()?;
+        }
+        if (columns > 0 && eof) {
+            await this.receive()?;
+        }
+        this.busy = false;
+        return Ok((id, parameters));
+    }
+
+    /// Keeps a prepared statement, closing the least recently used one past the limit.
+    fn remember(borrow mut this, sql: StringView, id: u32, parameters: u16) -> Result<void, MySqlError> {
+        if (this.statements.length >= this.statementLimit) {
+            var oldest: usize = 0;
+            for (i in 1..this.statements.length) {
+                if (this.statements[i].used < this.statements[oldest].used) {
+                    oldest = i;
+                }
+            }
+            let gone = this.statements.swapRemove(oldest);
+            allocated(this.closing.push(gone.id))?;
+        }
+        var text = Vector<u8>.create();
+        allocated(text.extend(sql.bytes()))?;
+        this.tick += 1;
+        return allocated(this.statements.push(CachedStatement {
+            sql: text,
+            id: id,
+            parameters: parameters,
+            used: this.tick,
+        }));
+    }
+
+    /// Drops the cached statement `id`, and closes it on the server.
+    fn forget(borrow mut this, id: u32) {
+        for (i in 0..this.statements.length) {
+            if (this.statements[i].id == id) {
+                let _ = this.statements.swapRemove(i);
+                if (this.closing.push(id).isErr()) {
+                    // out of memory: the statement stays open on the server until the session ends
+                }
+                return;
+            }
+        }
+    }
+
+    /// How many prepared statements the connection keeps open now.
+    public fn cachedStatements(borrow this) -> usize => this.statements.length;
+
+    // ---- Transactions ----
+
+    /// Starts a transaction (`START TRANSACTION`).
+    public async fn begin(borrow mut this) -> Result<void, MySqlError> {
+        let _ = await this.batch("START TRANSACTION")?;
+        return Ok();
+    }
+
+    /// Starts a read-only transaction (`START TRANSACTION READ ONLY`), which InnoDB runs without taking a transaction
+    /// id.
+    public async fn beginReadOnly(borrow mut this) -> Result<void, MySqlError> {
+        let _ = await this.batch("START TRANSACTION READ ONLY")?;
+        return Ok();
+    }
+
+    /// Commits the open transaction.
+    public async fn commit(borrow mut this) -> Result<void, MySqlError> {
+        let _ = await this.batch("COMMIT")?;
+        return Ok();
+    }
+
+    /// Rolls back the open transaction.
+    public async fn rollback(borrow mut this) -> Result<void, MySqlError> {
+        let _ = await this.batch("ROLLBACK")?;
+        return Ok();
+    }
+
+    // ---- Other commands ----
+
+    /// Checks that the server is there (COM_PING).
+    public async fn ping(borrow mut this) -> Result<void, MySqlError> {
+        this.command(COM_PING)?;
+        await this.dispatch()?;
+        let _ = await this.expectOk()?;
+        return Ok();
+    }
+
+    /// Makes `name` the session's database (COM_INIT_DB), as `USE` does.
+    public async fn selectDatabase(borrow mut this, name: StringView) -> Result<void, MySqlError> {
+        this.command(COM_INIT_DB)?;
+        allocated(this.payload.extend(name.bytes()))?;
+        await this.dispatch()?;
+        let _ = await this.expectOk()?;
+        return Ok();
+    }
+
+    /// Resets the session (COM_RESET_CONNECTION) without logging in again: rolls back an open transaction, drops
+    /// temporary tables, user variables and prepared statements, releases locks, and sets the session variables back
+    /// to their global values. MySQL 5.7.3 and MariaDB 10.2.4 and later.
+    public async fn reset(borrow mut this) -> Result<void, MySqlError> {
+        this.command(COM_RESET_CONNECTION)?;
+        await this.dispatch()?;
+        // The statements are gone with the session, so they are forgotten rather than closed.
+        this.statements.clear();
+        this.closing.clear();
+        let _ = await this.expectOk()?;
+        return Ok();
+    }
+
+    /// Ends the session politely (COM_QUIT, then TLS close_notify). Dropping the connection without it is safe too;
+    /// the server just counts an aborted connection.
+    public async fn close(borrow mut this) -> Result<void, MySqlError> {
+        this.busy = false;
+        this.command(COM_QUIT)?;
+        this.frame()?;
+        this.busy = true;
+        await this.send()?;
+        match (borrow mut this.transport) {
+            Transport.Secure(s) => {
+                match (await s.shutdown()) {
+                    Ok() => {}
+                    Err(e) => { return Err(MySqlError.Tls(e)); }
+                }
+            }
+            _ => {}
+        }
+        return Ok();
+    }
+
+    // ---- State ----
+
+    /// The outcome of the last statement that finished: its affected rows, last insert id and warnings.
+    public fn lastOutcome(borrow this) -> MySqlOutcome => this.last;
+
+    /// The last insert id of the last statement that finished (`LAST_INSERT_ID()`'s value when it set one).
+    public fn lastInsertId(borrow this) -> u64 => this.last.lastInsertId;
+
+    /// The rows the last statement that finished affected.
+    public fn affectedRows(borrow this) -> u64 => this.last.affectedRows;
+
+    /// Whether the connection can take another operation: not broken by an abandoned one.
+    public fn isReady(borrow this) -> bool => !this.busy;
+
+    /// Whether a transaction is open, as the server's last status said.
+    public fn inTransaction(borrow this) -> bool => this.status & STATUS_IN_TRANS != 0;
+
+    /// The server's status flags (`STATUS_…`), from its last OK or EOF packet.
+    public fn statusFlags(borrow this) -> u16 => this.status;
+
+    /// The server's version, as its handshake gave it: `8.4.3`, or `10.11.14-MariaDB-0ubuntu0.24.04.1`.
+    public fn serverVersion(borrow this) -> StringView => this.version.view();
+
+    /// Whether the server is MariaDB rather than MySQL, as its version says.
+    public fn isMariaDb(borrow this) -> bool => this.version.view().contains("MariaDB");
+
+    /// The session's id on the server (`CONNECTION_ID()`), for `KILL`.
+    public fn connectionId(borrow this) -> u32 => this.threadId;
+
+    /// Whether the connection is encrypted.
+    public fn isTls(borrow this) -> bool {
+        match (borrow this.transport) {
+            Transport.Secure(_) => { return true; }
+            _ => { return false; }
+        }
+    }
+}
+
+/// The first of `sets`, which a successful reply always has.
+fn firstOf(sets: borrow mut Vector<MySqlRows>) -> Result<MySqlRows, MySqlError> {
+    if (sets.length == 0) {
+        return Err(MySqlError.Protocol);
+    }
+    return Ok(sets.remove(0));
+}

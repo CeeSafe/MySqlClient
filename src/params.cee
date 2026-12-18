@@ -1,0 +1,176 @@
+/// The largest number of placeholders in one statement: the protocol counts them in 16 bits.
+const MAX_PARAMETERS: usize = 65535;
+
+/// The values for a prepared statement's `?` placeholders, in order, already encoded for COM_STMT_EXECUTE.
+///
+/// Every value travels in the binary protocol with its type, apart from the SQL, so it is never spliced into a query
+/// or escaped. Text goes as a string in the connection's character set (utf8mb4); bytes go as a BLOB, which the server
+/// takes as binary; numbers go in binary, so they are exact. A `MySqlParams` can be `clear`ed and reused, which keeps
+/// its buffers.
+@noncopy
+public struct MySqlParams {
+    /// Two bytes for each value: its type, and 0x80 when an integer is unsigned.
+    private types: Vector<u8>;
+    private nulls: Vector<bool>;
+    /// The non-null values, each as the binary protocol encodes it.
+    private values: Vector<u8>;
+
+    public fn create() -> MySqlParams =>
+        MySqlParams { types: Vector<u8>.create(), nulls: Vector<bool>.create(), values: Vector<u8>.create() };
+
+    /// How many values have been added.
+    public fn count(borrow this) -> usize => this.nulls.length;
+
+    /// Removes every value, keeping the memory.
+    public fn clear(borrow mut this) {
+        this.types.clear();
+        this.nulls.clear();
+        this.values.clear();
+    }
+
+    fn start(borrow mut this, kind: u8, unsigned: bool, isNull: bool) -> Result<void, MySqlError> {
+        if (this.nulls.length >= MAX_PARAMETERS) {
+            return Err(MySqlError.TooLarge);
+        }
+        allocated(this.types.pushLE(kind))?;
+        allocated(this.types.pushLE(if (unsigned) 0x80u8 else 0u8))?;
+        return allocated(this.nulls.push(isNull));
+    }
+
+    /// SQL NULL.
+    public fn sqlNull(borrow mut this) -> Result<void, MySqlError> => this.start(TYPE_NULL, false, true);
+
+    /// A BIGINT. The server converts it where the column is narrower, and fails (or warns, without strict mode) if
+    /// it does not fit.
+    public fn int64(borrow mut this, value: i64) -> Result<void, MySqlError> {
+        this.start(TYPE_LONGLONG, false, false)?;
+        return allocated(this.values.pushLE(value));
+    }
+
+    /// A BIGINT UNSIGNED.
+    public fn uint64(borrow mut this, value: u64) -> Result<void, MySqlError> {
+        this.start(TYPE_LONGLONG, true, false)?;
+        return allocated(this.values.pushLE(value));
+    }
+
+    /// An INT.
+    public fn int32(borrow mut this, value: i32) -> Result<void, MySqlError> {
+        this.start(TYPE_LONG, false, false)?;
+        return allocated(this.values.pushLE(value));
+    }
+
+    /// A DOUBLE.
+    public fn float64(borrow mut this, value: f64) -> Result<void, MySqlError> {
+        this.start(TYPE_DOUBLE, false, false)?;
+        return allocated(this.values.pushLE(value.bits()));
+    }
+
+    /// A FLOAT.
+    public fn float32(borrow mut this, value: f32) -> Result<void, MySqlError> {
+        this.start(TYPE_FLOAT, false, false)?;
+        return allocated(this.values.pushLE(value.bits()));
+    }
+
+    /// A boolean, as MySQL keeps one: TINYINT 1 or 0.
+    public fn bool(borrow mut this, value: bool) -> Result<void, MySqlError> {
+        this.start(TYPE_TINY, false, false)?;
+        return allocated(this.values.pushLE(if (value) 1u8 else 0u8));
+    }
+
+    /// Text in utf8mb4: a VARCHAR, and what dates, enums and the like can also be given as.
+    public fn text(borrow mut this, value: StringView) -> Result<void, MySqlError> {
+        this.start(TYPE_VAR_STRING, false, false)?;
+        return this.put(value.bytes());
+    }
+
+    /// Bytes for a BINARY, VARBINARY or BLOB column, sent as they are.
+    public fn bytes(borrow mut this, value: Slice<u8>) -> Result<void, MySqlError> {
+        this.start(TYPE_BLOB, false, false)?;
+        return this.put(value);
+    }
+
+    /// An exact DECIMAL, as its text (`-12.50`), so no digit is lost to a float: an optional sign, digits, and a
+    /// point with digits after it; anything else is `Parameters`.
+    public fn decimal(borrow mut this, value: StringView) -> Result<void, MySqlError> {
+        if (!isDecimal(value.bytes())) {
+            return Err(MySqlError.Parameters);
+        }
+        this.start(TYPE_NEWDECIMAL, false, false)?;
+        return this.put(value.bytes());
+    }
+
+    /// A JSON document, as its text. It is sent as a string, which a JSON column checks and converts; in an
+    /// expression, wrap the placeholder in `CAST(? AS JSON)` (MySQL) or `JSON_COMPACT(?)` to make it JSON.
+    public fn json(borrow mut this, value: StringView) -> Result<void, MySqlError> =>
+        this.text(value);
+
+    /// A DATE: the date of `value` (its time is not sent).
+    public fn date(borrow mut this, value: MySqlDateTime) -> Result<void, MySqlError> {
+        this.start(TYPE_DATE, false, false)?;
+        let day = MySqlDateTime.date(value.year, value.month, value.day);
+        return allocated(putBinaryDateTime(mut this.values, day));
+    }
+
+    /// A DATETIME, to the microsecond.
+    public fn dateTime(borrow mut this, value: MySqlDateTime) -> Result<void, MySqlError> {
+        this.start(TYPE_DATETIME, false, false)?;
+        return allocated(putBinaryDateTime(mut this.values, value));
+    }
+
+    /// A TIMESTAMP, in the session's `time_zone`, to the microsecond.
+    public fn timestamp(borrow mut this, value: MySqlDateTime) -> Result<void, MySqlError> {
+        this.start(TYPE_TIMESTAMP, false, false)?;
+        return allocated(putBinaryDateTime(mut this.values, value));
+    }
+
+    /// A TIME: a time of day, or a signed length of time.
+    public fn time(borrow mut this, value: MySqlTime) -> Result<void, MySqlError> {
+        this.start(TYPE_TIME, false, false)?;
+        return allocated(putBinaryTime(mut this.values, value));
+    }
+
+    fn put(borrow mut this, bytes: Slice<u8>) -> Result<void, MySqlError> {
+        if (bytes.length > MAX_PACKET) {
+            return Err(MySqlError.TooLarge);
+        }
+        return allocated(putLenencBytes(mut this.values, bytes));
+    }
+
+    /// Appends the part of COM_STMT_EXECUTE after the iteration count, for a statement with values: the NULL bitmap,
+    /// 1 (the types follow), the types, and the values.
+    fn encode(borrow this, out: borrow mut Vector<u8>) -> Result<void, AllocError> {
+        let n = this.nulls.length;
+        let bitmapAt = out.length;
+        out.resize(bitmapAt + (n + 7) / 8, 0)?;
+        for (i in 0..n) {
+            if (this.nulls[i]) {
+                out[bitmapAt + i / 8] = out[bitmapAt + i / 8] | truncate<u8>(1u32 << truncate<u32>(i % 8));
+            }
+        }
+        out.pushLE(1u8)?;
+        out.extend(this.types.view())?;
+        return out.extend(this.values.view());
+    }
+}
+
+/// Whether `text` is `[+-]digits[.digits]`, with a digit on at least one side of the point.
+fn isDecimal(text: Slice<u8>) -> bool {
+    var at: usize = 0;
+    if (text.length > 0 && (text[0] == '-' || text[0] == '+')) {
+        at = 1;
+    }
+    var digits: usize = 0;
+    var point = false;
+    while (at < text.length) {
+        let b = text[at];
+        if (b >= '0' && b <= '9') {
+            digits += 1;
+        } else if (b == '.' && !point) {
+            point = true;
+        } else {
+            return false;
+        }
+        at += 1;
+    }
+    return digits > 0;
+}

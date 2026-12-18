@@ -1,0 +1,112 @@
+// Runs SQL and prints each result set as tab-separated text, or the server's error.
+// Usage: query <url> <sql> [<value>...]
+//   query "mysql://cee:cee_test_pw@127.0.0.1:33306/ceetest" "SELECT NOW(), VERSION()"
+//   query "mysql://cee:cee_test_pw@127.0.0.1:33306/ceetest" "SELECT ? + 1, ?" 41 hello
+// With no values the SQL goes as a text query, which may hold several statements; with values it is prepared, and
+// each value is bound as text.
+import mysql.MySqlConfig;
+import mysql.MySqlConnection;
+import mysql.MySqlError;
+import mysql.MySqlErrors;
+import mysql.MySqlParams;
+import mysql.MySqlRows;
+
+async fn say(text: StringView) {
+    match (await AsyncConsole.write(text)) {
+        Ok() => {}
+        Err(_) => {}
+    }
+}
+
+fn show(rows: borrow MySqlRows, out: borrow mut String) -> Result<void, AllocError> {
+    if (rows.columnCount() == 0) {
+        let outcome = rows.outcome();
+        let affected = outcome.affectedRows;
+        let id = outcome.lastInsertId;
+        let warnings = outcome.warnings;
+        return out.format($"OK: {affected} rows affected, last insert id {id}, {warnings} warnings\n");
+    }
+    for (c in 0..rows.columnCount()) {
+        if (c > 0) {
+            out.append("\t")?;
+        }
+        out.append(rows.columnName(c))?;
+    }
+    out.append("\n")?;
+    for (r in 0..rows.rowCount()) {
+        for (c in 0..rows.columnCount()) {
+            if (c > 0) {
+                out.append("\t")?;
+            }
+            if (!rows.appendText(r, c, out)?) {
+                out.append("NULL")?;
+            }
+        }
+        out.append("\n")?;
+    }
+    return Ok();
+}
+
+async fn run(config: borrow MySqlConfig, sql: StringView) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(config)?;
+    var params = MySqlParams.create();
+    var i: usize = 3;
+    loop {
+        match (Process.argument(i)) {
+            Some(v) => { params.text(v)?; }
+            null => { break; }
+        }
+        i += 1;
+    }
+    let outcome = if (params.count() == 0) await connection.simpleQueryAll(sql) else await connection.queryAll(
+        sql,
+        params,
+    );
+    let sets = match (outcome) {
+        Ok(s) => s,
+        Err(e) => {
+            var message = String.create();
+            let _ = MySqlErrors.write(borrow e, mut message);
+            let _ = message.append("\n");
+            await say(message.view());
+            return Err(e);
+        }
+    };
+    var text = String.create();
+    for (s in 0..sets.length) {
+        if (show(borrow sets[s], mut text).isErr()) {
+            return Err(MySqlError.OutOfMemory);
+        }
+    }
+    await say(text.view());
+    let version = connection.serverVersion();
+    var footer = String.create();
+    let secure = if (connection.isTls()) "TLS" else "plain";
+    let _ = footer.format($"({secure}, {version})\n");
+    await say(footer.view());
+    await connection.close()?;
+    return Ok();
+}
+
+fn main() -> i32 {
+    let url = Process.argument(1);
+    let sql = Process.argument(2);
+    if (url == null || sql == null) {
+        Console.writeErrorLine("usage: query <url> <sql> [<value>...]");
+        return 2;
+    }
+    let config = match (MySqlConfig.parse(url!)) {
+        Ok(c) => c,
+        Err(e) => {
+            Console.writeErrorLine(MySqlErrors.describe(borrow e));
+            return 2;
+        }
+    };
+    match (Async.run(run(config, sql!))) {
+        Ok() => { return 0; }
+        Err(e) => {
+            Console.writeErrorLine(MySqlErrors.describe(borrow e));
+            return 1;
+        }
+    }
+}

@@ -1,0 +1,334 @@
+// Dates and times as MySQL holds them, the values of DATE, DATETIME, TIMESTAMP and TIME columns: civil fields, with
+// no time zone (a TIMESTAMP is shown in the session's `time_zone`), and the binary protocol's encodings of them.
+
+/// A DATE, DATETIME or TIMESTAMP value: a civil date and time to the microsecond, in no time zone. A DATE has a
+/// zero time. MySQL allows the zero date `0000-00-00` and dates with a zero month or day where `sql_mode` permits
+/// them, so the fields are taken as they come.
+public struct MySqlDateTime {
+    public year: u16;
+    public month: u8;
+    public day: u8;
+    public hour: u8;
+    public minute: u8;
+    public second: u8;
+    public microsecond: u32;
+
+    /// A date at midnight.
+    public fn date(year: u16, month: u8, day: u8) -> MySqlDateTime =>
+        MySqlDateTime { year: year, month: month, day: day, hour: 0, minute: 0, second: 0, microsecond: 0 };
+
+    /// A date and time.
+    public fn create(
+        year: u16,
+        month: u8,
+        day: u8,
+        hour: u8,
+        minute: u8,
+        second: u8,
+        microsecond: u32,
+    ) -> MySqlDateTime => MySqlDateTime {
+        year: year,
+        month: month,
+        day: day,
+        hour: hour,
+        minute: minute,
+        second: second,
+        microsecond: microsecond,
+    };
+
+    /// The UTC date and time `micros` microseconds after 1970-01-01 00:00:00, or null outside the years 0 to 9999.
+    public fn fromUnixMicros(micros: i64) -> MySqlDateTime? {
+        var days = micros / 86400000000;
+        var rest = micros % 86400000000;
+        if (rest < 0) {
+            rest += 86400000000;
+            days -= 1;
+        }
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719468;
+        let era = (if (z >= 0) z else z - 146096) / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if (mp < 10) mp + 3 else mp - 9;
+        let y = yoe + era * 400 + (if (m <= 2) 1 else 0);
+        if (y < 0 || y > 9999) {
+            return null;
+        }
+        let seconds = rest / 1000000;
+        return MySqlDateTime {
+            year: truncate<u16>(y),
+            month: truncate<u8>(m),
+            day: truncate<u8>(d),
+            hour: truncate<u8>(seconds / 3600),
+            minute: truncate<u8>(seconds / 60 % 60),
+            second: truncate<u8>(seconds % 60),
+            microsecond: truncate<u32>(rest % 1000000),
+        };
+    }
+
+    /// Microseconds since 1970-01-01 00:00:00, taking the value as UTC. A month or day of zero counts as 1.
+    public fn toUnixMicros(borrow this) -> i64 {
+        // Howard Hinnant's days_from_civil.
+        let month = (this.month.max(1)) as i64;
+        let day = (this.day.max(1)) as i64;
+        let y = (this.year as i64) - (if (month <= 2) 1 else 0);
+        let era = (if (y >= 0) y else y - 399) / 400;
+        let yoe = y - era * 400;
+        let mp = if (month > 2) month - 3 else month + 9;
+        let doy = (153 * mp + 2) / 5 + day - 1;
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        let days = era * 146097 + doe - 719468;
+        let seconds = days * 86400 + (this.hour as i64) * 3600 + (this.minute as i64) * 60 + (this.second as i64);
+        return seconds * 1000000 + (this.microsecond as i64);
+    }
+
+    /// Whether the time of day is zero, as in a DATE.
+    public fn isDateOnly(borrow this) -> bool =>
+        this.hour == 0 && this.minute == 0 && this.second == 0 && this.microsecond == 0;
+
+    /// Appends `YYYY-MM-DD HH:MM:SS`, with `.ffffff` when there are microseconds: MySQL's own text form.
+    public fn write(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        this.writeDate(out)?;
+        out.append(" ")?;
+        return writeClock(out, this.hour as u32, this.minute, this.second, this.microsecond);
+    }
+
+    /// Appends `YYYY-MM-DD`.
+    public fn writeDate(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        let year = this.year;
+        let month = this.month;
+        let day = this.day;
+        return out.format($"{year:04}-{month:02}-{day:02}");
+    }
+
+    /// The value of `YYYY-MM-DD`, `YYYY-MM-DD HH:MM:SS` or that with up to six fractional digits (a `T` may stand for
+    /// the space), or null.
+    public fn parse(text: Slice<u8>) -> MySqlDateTime? {
+        if (text.length < 10 || text[4] != '-' || text[7] != '-') {
+            return null;
+        }
+        var value = MySqlDateTime.date(
+            truncate<u16>(digits(text[0..4])?),
+            truncate<u8>(digits(text[5..7])?),
+            truncate<u8>(digits(text[8..10])?),
+        );
+        if (text.length == 10) {
+            return value;
+        }
+        if (text.length < 19 || (text[10] != ' ' && text[10] != 'T') || text[13] != ':' || text[16] != ':') {
+            return null;
+        }
+        value.hour = truncate<u8>(digits(text[11..13])?);
+        value.minute = truncate<u8>(digits(text[14..16])?);
+        value.second = truncate<u8>(digits(text[17..19])?);
+        value.microsecond = fraction(text[19..])?;
+        return value;
+    }
+}
+
+/// A TIME value: a signed length of time, up to 838:59:59.999999 either way, kept as days and a time of day as the
+/// binary protocol sends it.
+public struct MySqlTime {
+    public negative: bool;
+    public days: u32;
+    public hours: u8;
+    public minutes: u8;
+    public seconds: u8;
+    public microseconds: u32;
+
+    /// A time of day, or a positive length of time under 24 hours.
+    public fn create(hours: u8, minutes: u8, seconds: u8, microseconds: u32) -> MySqlTime => MySqlTime {
+        negative: false,
+        days: 0,
+        hours: hours,
+        minutes: minutes,
+        seconds: seconds,
+        microseconds: microseconds,
+    };
+
+    /// `micros` microseconds, negative or positive.
+    public fn fromMicros(micros: i64) -> MySqlTime {
+        let magnitude = micros.unsignedAbs();
+        let seconds = magnitude / 1000000;
+        return MySqlTime {
+            negative: micros < 0,
+            days: truncate<u32>(seconds / 86400),
+            hours: truncate<u8>(seconds / 3600 % 24),
+            minutes: truncate<u8>(seconds / 60 % 60),
+            seconds: truncate<u8>(seconds % 60),
+            microseconds: truncate<u32>(magnitude % 1000000),
+        };
+    }
+
+    /// The length in microseconds, negative for a negative time.
+    public fn totalMicros(borrow this) -> i64 {
+        let seconds = (this.days as i64) * 86400 + (this.hours as i64) * 3600 + (this.minutes as i64) * 60 +
+            (this.seconds as i64);
+        let total = seconds * 1000000 + (this.microseconds as i64);
+        return if (this.negative) 0 - total else total;
+    }
+
+    /// Appends `[-]HH:MM:SS`, hours counting the days, with `.ffffff` when there are microseconds.
+    public fn write(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        if (this.negative) {
+            out.append("-")?;
+        }
+        return writeClock(out, this.days * 24 + (this.hours as u32), this.minutes, this.seconds, this.microseconds);
+    }
+
+    /// The value of `[-]H…H:MM:SS` with up to six fractional digits, or null.
+    public fn parse(text: Slice<u8>) -> MySqlTime? {
+        var rest = text;
+        var negative = false;
+        if (rest.length > 0 && rest[0] == '-') {
+            negative = true;
+            rest = rest[1..];
+        }
+        let colon = rest.indexOfByte(':')?;
+        if (colon == 0 || rest.length < colon + 6 || rest[colon + 3] != ':') {
+            return null;
+        }
+        let hours = digits(rest[0..colon])?;
+        var value = MySqlTime.create(
+            0,
+            truncate<u8>(digits(rest[colon + 1..colon + 3])?),
+            truncate<u8>(digits(rest[colon + 4..colon + 6])?),
+            fraction(rest[colon + 6..])?,
+        );
+        value.negative = negative;
+        value.days = truncate<u32>(hours / 24);
+        value.hours = truncate<u8>(hours % 24);
+        return value;
+    }
+}
+
+/// `HH:MM:SS` with `.ffffff` when `micros` is not 0.
+fn writeClock(out: borrow mut String, hours: u32, minutes: u8, seconds: u8, micros: u32) -> Result<void, AllocError> {
+    out.format($"{hours:02}:{minutes:02}:{seconds:02}")?;
+    if (micros > 0) {
+        out.format($".{micros:06}")?;
+    }
+    return Ok();
+}
+
+/// The number written in ASCII digits only (at most 9), or null.
+fn digits(text: Slice<u8>) -> u64? {
+    if (text.length == 0 || text.length > 9) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (c in text) {
+        if (c < '0' || c > '9') {
+            return null;
+        }
+        n = n * 10 + ((c - '0') as u64);
+    }
+    return n;
+}
+
+/// Microseconds from `.f…` (up to six digits, padded on the right), or 0 for no fraction; null otherwise.
+fn fraction(text: Slice<u8>) -> u32? {
+    if (text.length == 0) {
+        return 0;
+    }
+    if (text[0] != '.' || text.length < 2 || text.length > 7) {
+        return null;
+    }
+    var n = truncate<u32>(digits(text[1..])?);
+    for (i in text.length..7) {
+        n *= 10;
+    }
+    return n;
+}
+
+/// Appends the binary protocol's DATE, DATETIME or TIMESTAMP: a length (0, 4, 7 or 11), then the fields that are
+/// not zero from the right.
+fn putBinaryDateTime(out: borrow mut Vector<u8>, v: MySqlDateTime) -> Result<void, AllocError> {
+    var length: u8 = 11;
+    if (v.microsecond == 0) {
+        length = if (v.hour == 0 && v.minute == 0 && v.second == 0) 4 else 7;
+        if (length == 4 && v.year == 0 && v.month == 0 && v.day == 0) {
+            length = 0;
+        }
+    }
+    out.pushLE(length)?;
+    if (length >= 4) {
+        out.pushLE(v.year)?;
+        out.pushLE(v.month)?;
+        out.pushLE(v.day)?;
+    }
+    if (length >= 7) {
+        out.pushLE(v.hour)?;
+        out.pushLE(v.minute)?;
+        out.pushLE(v.second)?;
+    }
+    if (length == 11) {
+        out.pushLE(v.microsecond)?;
+    }
+    return Ok();
+}
+
+/// Appends the binary protocol's TIME: a length (0, 8 or 12), then the sign, the days, the clock and the
+/// microseconds.
+fn putBinaryTime(out: borrow mut Vector<u8>, v: MySqlTime) -> Result<void, AllocError> {
+    let zero = v.days == 0 && v.hours == 0 && v.minutes == 0 && v.seconds == 0;
+    var length: u8 = if (v.microseconds > 0) 12 else if (zero) 0 else 8;
+    out.pushLE(length)?;
+    if (length >= 8) {
+        out.pushLE(if (v.negative) 1u8 else 0u8)?;
+        out.pushLE(v.days)?;
+        out.pushLE(v.hours)?;
+        out.pushLE(v.minutes)?;
+        out.pushLE(v.seconds)?;
+    }
+    if (length == 12) {
+        out.pushLE(v.microseconds)?;
+    }
+    return Ok();
+}
+
+/// A binary DATE, DATETIME or TIMESTAMP's fields (after its length byte): 0, 4, 7 or 11 bytes.
+fn readBinaryDateTime(b: Slice<u8>) -> MySqlDateTime? {
+    var v = MySqlDateTime.date(0, 0, 0);
+    if (b.length == 0) {
+        return v;
+    }
+    if (b.length != 4 && b.length != 7 && b.length != 11) {
+        return null;
+    }
+    v.year = b.readLE<u16>(0);
+    v.month = b[2];
+    v.day = b[3];
+    if (b.length >= 7) {
+        v.hour = b[4];
+        v.minute = b[5];
+        v.second = b[6];
+    }
+    if (b.length == 11) {
+        v.microsecond = b.readLE<u32>(7);
+    }
+    return v;
+}
+
+/// A binary TIME's fields (after its length byte): 0, 8 or 12 bytes.
+fn readBinaryTime(b: Slice<u8>) -> MySqlTime? {
+    var v = MySqlTime.create(0, 0, 0, 0);
+    if (b.length == 0) {
+        return v;
+    }
+    if (b.length != 8 && b.length != 12) {
+        return null;
+    }
+    v.negative = b[0] == 1;
+    v.days = b.readLE<u32>(1);
+    v.hours = b[5];
+    v.minutes = b[6];
+    v.seconds = b[7];
+    if (b.length == 12) {
+        v.microseconds = b.readLE<u32>(8);
+    }
+    return v;
+}

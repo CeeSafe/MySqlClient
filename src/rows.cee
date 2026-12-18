@@ -1,0 +1,513 @@
+/// Where a value is in `MySqlRows`' buffer: `length` bytes from `at`, or SQL NULL.
+struct MySqlCell {
+    at: usize;
+    length: u32;
+    isNull: bool;
+}
+
+/// A column definition, as the server sent it.
+struct MySqlColumn {
+    nameAt: usize;
+    nameLength: usize;
+    tableAt: usize;
+    tableLength: usize;
+    charset: u16;
+    length: u32;
+    kind: u8;
+    flags: u16;
+    decimals: u8;
+}
+
+/// What a statement did, from the OK packet that ended it (or the EOF that ended its rows).
+public struct MySqlOutcome {
+    /// Rows inserted, updated or deleted: for an UPDATE, those it changed, or those it matched with `found-rows`;
+    /// an `INSERT … ON DUPLICATE KEY UPDATE` counts 1 for each row inserted and 2 for each updated.
+    public affectedRows: u64;
+    /// The AUTO_INCREMENT value the statement made, or set with `LAST_INSERT_ID(n)`: the first row's when it inserted
+    /// several. 0 when there is none.
+    public lastInsertId: u64;
+    /// How many warnings the statement left (`SHOW WARNINGS` lists them).
+    public warnings: u16;
+    /// The server's status flags (`STATUS_…`) after the statement.
+    public status: u16;
+
+    fn none() -> MySqlOutcome => MySqlOutcome { affectedRows: 0, lastInsertId: 0, warnings: 0, status: 0 };
+
+    /// Whether a transaction is open after the statement.
+    public fn inTransaction(borrow this) -> bool => this.status & STATUS_IN_TRANS != 0;
+}
+
+/// One result set: its columns, and every row.
+///
+/// The rows' bytes are kept as the server sent them, in one buffer, with an offset and a length for each cell, so
+/// reading a result allocates per result, not per row or per value. A prepared statement's rows come in the binary
+/// protocol (numbers, dates and times in binary), a text query's in the text protocol (every value as text); the
+/// getters read either. Rows and columns are numbered from 0; an index out of range panics.
+@noncopy
+public struct MySqlRows {
+    private data: Vector<u8>;
+    private cells: Vector<MySqlCell>;
+    private columns: Vector<MySqlColumn>;
+    private names: Vector<u8>;
+    private rows: usize;
+    private binary: bool;
+    private result: MySqlOutcome;
+
+    public fn create() -> MySqlRows => MySqlRows {
+        data: Vector<u8>.create(),
+        cells: Vector<MySqlCell>.create(),
+        columns: Vector<MySqlColumn>.create(),
+        names: Vector<u8>.create(),
+        rows: 0,
+        binary: false,
+        result: MySqlOutcome.none(),
+    };
+
+    /// The number of rows.
+    public fn rowCount(borrow this) -> usize => this.rows;
+
+    /// The number of columns (0 for a statement that returns no rows).
+    public fn columnCount(borrow this) -> usize => this.columns.length;
+
+    /// What the statement did: affected rows, the last insert id, warnings and status.
+    public fn outcome(borrow this) -> MySqlOutcome => this.result;
+
+    /// Column `c`'s name (its alias, if the query gave one).
+    public fn columnName(borrow this, c: usize) -> StringView {
+        let column = this.columns[c];
+        // Names were checked as UTF-8 when the column definition arrived.
+        return StringView.fromUtf8(this.names[column.nameAt..column.nameAt + column.nameLength]) ?? "";
+    }
+
+    /// The table column `c` comes from (its alias), or `""` for an expression.
+    public fn columnTable(borrow this, c: usize) -> StringView {
+        let column = this.columns[c];
+        return StringView.fromUtf8(this.names[column.tableAt..column.tableAt + column.tableLength]) ?? "";
+    }
+
+    /// Column `c`'s type: one of the `TYPE_…` constants.
+    public fn columnType(borrow this, c: usize) -> u8 => this.columns[c].kind;
+
+    /// Column `c`'s flags: `FLAG_…` constants together.
+    public fn columnFlags(borrow this, c: usize) -> u16 => this.columns[c].flags;
+
+    /// Column `c`'s character set and collation number: 63 (`CHARSET_BINARY`) for bytes.
+    public fn columnCharset(borrow this, c: usize) -> u16 => this.columns[c].charset;
+
+    /// Column `c`'s digits after the point: for DECIMAL, and the fractional seconds of times.
+    public fn columnDecimals(borrow this, c: usize) -> u8 => this.columns[c].decimals;
+
+    /// Whether column `c` is an UNSIGNED number.
+    public fn isUnsigned(borrow this, c: usize) -> bool => this.columns[c].flags & FLAG_UNSIGNED != 0;
+
+    /// Whether column `c` holds bytes rather than text: a BINARY, VARBINARY or BLOB column, or a BIT.
+    public fn isBinary(borrow this, c: usize) -> bool {
+        let column = this.columns[c];
+        return column.kind == TYPE_BIT || (isStringType(column.kind) && column.charset == CHARSET_BINARY &&
+            column.kind != TYPE_JSON);
+    }
+
+    /// The index of the first column named `name` (compared exactly, then ignoring ASCII case), or null.
+    public fn columnIndex(borrow this, name: StringView) -> usize? {
+        for (c in 0..this.columns.length) {
+            if (this.columnName(c) == name) {
+                return c;
+            }
+        }
+        for (c in 0..this.columns.length) {
+            if (this.columnName(c).equalsIgnoreAsciiCase(name)) {
+                return c;
+            }
+        }
+        return null;
+    }
+
+    fn cell(borrow this, row: usize, c: usize) -> MySqlCell {
+        if (row >= this.rows || c >= this.columns.length) {
+            return this.cells[this.cells.length]; // out of range: panics with the index
+        }
+        return this.cells[row * this.columns.length + c];
+    }
+
+    /// Whether the value at `row`, column `c` is SQL NULL.
+    public fn isNull(borrow this, row: usize, c: usize) -> bool => this.cell(row, c).isNull;
+
+    /// The value's bytes as the server sent them, or null for SQL NULL: its text in a text query's rows; in a
+    /// prepared statement's, the bytes of a string, or the binary form of a number, date or time.
+    public fn raw(borrow this, row: usize, c: usize) -> Slice<u8>? {
+        let cell = this.cell(row, c);
+        if (cell.isNull) {
+            return null;
+        }
+        return this.data[cell.at..cell.at + (cell.length as usize)];
+    }
+
+    /// Whether the value's bytes are its text: every value of a text query, and strings, decimals, JSON, enums and
+    /// sets of a prepared statement.
+    fn isTextual(borrow this, c: usize) -> bool => !this.binary || isStringType(this.columns[c].kind);
+
+    /// The value as text, or null for SQL NULL, for a value whose bytes are not UTF-8, and for a number, date or time
+    /// in a prepared statement's rows: use the typed getters, or `appendText`, for those.
+    public fn text(borrow this, row: usize, c: usize) -> StringView? {
+        if (!this.isTextual(c)) {
+            return null;
+        }
+        return StringView.fromUtf8(this.raw(row, c)?);
+    }
+
+    /// The bytes of a string, BLOB or BIT value, or null for SQL NULL and for a number, date or time in a prepared
+    /// statement's rows.
+    public fn bytes(borrow this, row: usize, c: usize) -> Slice<u8>? {
+        if (!this.isTextual(c) && this.columns[c].kind != TYPE_BIT) {
+            return null;
+        }
+        return this.raw(row, c);
+    }
+
+    /// A DECIMAL's exact text (`-12.50`), or null for SQL NULL. The same as `text`, named for what it is for.
+    public fn decimal(borrow this, row: usize, c: usize) -> StringView? => this.text(row, c);
+
+    /// A JSON value's text, or null for SQL NULL. The same as `text`.
+    public fn json(borrow this, row: usize, c: usize) -> StringView? => this.text(row, c);
+
+    /// The value as an `i64`: an integer of any width, a YEAR, a BIT of up to 63 bits, or text that is an integer;
+    /// null for SQL NULL, a value out of range, a float, or other text.
+    public fn int64(borrow this, row: usize, c: usize) -> i64? {
+        let bytes = this.raw(row, c)?;
+        let column = this.columns[c];
+        if (column.kind == TYPE_BIT) {
+            return checkedTruncate<i64>(bitValue(bytes)?);
+        }
+        if (!this.binary || isStringType(column.kind)) {
+            return bytes.parseInt<i64>();
+        }
+        let unsigned = column.flags & FLAG_UNSIGNED != 0;
+        if (column.kind == TYPE_TINY && bytes.length == 1) {
+            return if (unsigned) (bytes[0] as i64) else (bytes.readLE<i8>(0) as i64);
+        }
+        if ((column.kind == TYPE_SHORT || column.kind == TYPE_YEAR) && bytes.length == 2) {
+            return if (unsigned) (bytes.readLE<u16>(0) as i64) else (bytes.readLE<i16>(0) as i64);
+        }
+        if ((column.kind == TYPE_LONG || column.kind == TYPE_INT24) && bytes.length == 4) {
+            return if (unsigned) (bytes.readLE<u32>(0) as i64) else (bytes.readLE<i32>(0) as i64);
+        }
+        if (column.kind == TYPE_LONGLONG && bytes.length == 8) {
+            return if (unsigned) checkedTruncate<i64>(bytes.readLE<u64>(0)) else bytes.readLE<i64>(0);
+        }
+        return null;
+    }
+
+    /// The value as a `u64`, as `int64`: null for a negative value too.
+    public fn uint64(borrow this, row: usize, c: usize) -> u64? {
+        let column = this.columns[c];
+        if (this.binary && column.kind == TYPE_LONGLONG && column.flags & FLAG_UNSIGNED != 0) {
+            let bytes = this.raw(row, c)?;
+            if (bytes.length == 8) {
+                return bytes.readLE<u64>(0);
+            }
+            return null;
+        }
+        if (column.kind == TYPE_BIT) {
+            return bitValue(this.raw(row, c)?);
+        }
+        if (!this.binary || isStringType(column.kind)) {
+            return this.raw(row, c)?.parseInt<u64>();
+        }
+        return checkedTruncate<u64>(this.int64(row, c)?);
+    }
+
+    /// The value as an `i32`, as `int64`.
+    public fn int32(borrow this, row: usize, c: usize) -> i32? => checkedTruncate<i32>(this.int64(row, c)?);
+
+    /// The value as an `f64`: a DOUBLE or FLOAT, an integer, or text that is a number (a DECIMAL's, rounded); null
+    /// for SQL NULL and other text.
+    public fn float64(borrow this, row: usize, c: usize) -> f64? {
+        let bytes = this.raw(row, c)?;
+        let column = this.columns[c];
+        if (!this.binary || isStringType(column.kind)) {
+            return bytes.parseFloat<f64>();
+        }
+        if (column.kind == TYPE_DOUBLE && bytes.length == 8) {
+            return f64.fromBits(bytes.readLE<u64>(0));
+        }
+        if (column.kind == TYPE_FLOAT && bytes.length == 4) {
+            return f32.fromBits(bytes.readLE<u32>(0)) as f64;
+        }
+        if (column.kind == TYPE_LONGLONG && column.flags & FLAG_UNSIGNED != 0) {
+            return round<f64>(this.uint64(row, c)?);
+        }
+        return round<f64>(this.int64(row, c)?);
+    }
+
+    /// The value as a boolean, as MySQL keeps one: an integer, true when it is not 0; null for SQL NULL and for a
+    /// value that is not an integer.
+    public fn bool(borrow this, row: usize, c: usize) -> bool? {
+        let column = this.columns[c];
+        if (column.kind == TYPE_LONGLONG && column.flags & FLAG_UNSIGNED != 0) {
+            return this.uint64(row, c)? != 0;
+        }
+        return this.int64(row, c)? != 0;
+    }
+
+    /// A DATE, DATETIME or TIMESTAMP value (or text in their form), or null for SQL NULL and other values.
+    public fn dateTime(borrow this, row: usize, c: usize) -> MySqlDateTime? {
+        let bytes = this.raw(row, c)?;
+        let kind = this.columns[c].kind;
+        if (this.binary && (kind == TYPE_DATE || kind == TYPE_DATETIME || kind == TYPE_TIMESTAMP ||
+            kind == TYPE_NEWDATE)) {
+            return readBinaryDateTime(bytes);
+        }
+        if (!this.isTextual(c)) {
+            return null;
+        }
+        return MySqlDateTime.parse(bytes);
+    }
+
+    /// A TIME value (or text in its form), or null for SQL NULL and other values.
+    public fn time(borrow this, row: usize, c: usize) -> MySqlTime? {
+        let bytes = this.raw(row, c)?;
+        if (this.binary && this.columns[c].kind == TYPE_TIME) {
+            return readBinaryTime(bytes);
+        }
+        if (!this.isTextual(c)) {
+            return null;
+        }
+        return MySqlTime.parse(bytes);
+    }
+
+    /// Appends the value's text to `out`, whatever its type and protocol: numbers in decimal, dates and times as
+    /// MySQL writes them, bytes that are not UTF-8 with each bad sequence replaced by U+FFFD. False, appending
+    /// nothing, for SQL NULL.
+    public fn appendText(borrow this, row: usize, c: usize, out: borrow mut String) -> Result<bool, AllocError> {
+        let bytes = this.raw(row, c) ?? { return Ok(false); };
+        let kind = this.columns[c].kind;
+        if (this.isTextual(c)) {
+            match (StringView.fromUtf8(bytes)) {
+                Some(t) => { out.append(t)?; }
+                null => {
+                    let lossy = ByteStringView.fromBytes(bytes).toUtf8Lossy()?;
+                    out.append(lossy.view())?;
+                }
+            }
+            return Ok(true);
+        }
+        if (kind == TYPE_DOUBLE || kind == TYPE_FLOAT) {
+            if (kind == TYPE_FLOAT && bytes.length == 4) {
+                let x = f32.fromBits(bytes.readLE<u32>(0));
+                out.format($"{x}")?;
+            } else if (bytes.length == 8) {
+                let x = f64.fromBits(bytes.readLE<u64>(0));
+                out.format($"{x}")?;
+            }
+            return Ok(true);
+        }
+        if (kind == TYPE_DATE || kind == TYPE_NEWDATE) {
+            match (readBinaryDateTime(bytes)) {
+                Some(d) => { d.writeDate(out)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (kind == TYPE_DATETIME || kind == TYPE_TIMESTAMP) {
+            match (readBinaryDateTime(bytes)) {
+                Some(d) => { d.write(out)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (kind == TYPE_TIME) {
+            match (readBinaryTime(bytes)) {
+                Some(t) => { t.write(out)?; }
+                null => {}
+            }
+            return Ok(true);
+        }
+        if (kind == TYPE_LONGLONG && this.isUnsigned(c)) {
+            let n = this.uint64(row, c) ?? 0;
+            out.format($"{n}")?;
+            return Ok(true);
+        }
+        let n = this.int64(row, c) ?? 0;
+        out.format($"{n}")?;
+        return Ok(true);
+    }
+
+    // ---- By column name: the first column so named, as `columnIndex` finds it; null when there is none ----
+
+    public fn isNullNamed(borrow this, row: usize, name: StringView) -> bool? =>
+        this.isNull(row, this.columnIndex(name)?);
+    public fn textNamed(borrow this, row: usize, name: StringView) -> StringView? =>
+        this.text(row, this.columnIndex(name)?);
+    public fn bytesNamed(borrow this, row: usize, name: StringView) -> Slice<u8>? =>
+        this.bytes(row, this.columnIndex(name)?);
+    public fn int64Named(borrow this, row: usize, name: StringView) -> i64? => this.int64(row, this.columnIndex(name)?);
+    public fn uint64Named(borrow this, row: usize, name: StringView) -> u64? =>
+        this.uint64(row, this.columnIndex(name)?);
+    public fn int32Named(borrow this, row: usize, name: StringView) -> i32? => this.int32(row, this.columnIndex(name)?);
+    public fn float64Named(borrow this, row: usize, name: StringView) -> f64? =>
+        this.float64(row, this.columnIndex(name)?);
+    public fn boolNamed(borrow this, row: usize, name: StringView) -> bool? => this.bool(row, this.columnIndex(name)?);
+    public fn decimalNamed(borrow this, row: usize, name: StringView) -> StringView? =>
+        this.decimal(row, this.columnIndex(name)?);
+    public fn dateTimeNamed(borrow this, row: usize, name: StringView) -> MySqlDateTime? =>
+        this.dateTime(row, this.columnIndex(name)?);
+    public fn timeNamed(borrow this, row: usize, name: StringView) -> MySqlTime? =>
+        this.time(row, this.columnIndex(name)?);
+
+    // ---- Filling, as the packets arrive ----
+
+    fn setOutcome(borrow mut this, outcome: MySqlOutcome) {
+        this.result = outcome;
+    }
+
+    fn setBinary(borrow mut this, binary: bool) {
+        this.binary = binary;
+    }
+
+    /// Takes a column definition (Protocol::ColumnDefinition41).
+    fn addColumn(borrow mut this, body: Slice<u8>) -> Result<void, MySqlError> {
+        var at: usize = 0;
+        let _ = readLenencSpan(body, mut at)?; // catalog, "def"
+        let _ = readLenencSpan(body, mut at)?; // schema
+        let table = readLenencSpan(body, mut at)?;
+        let _ = readLenencSpan(body, mut at)?; // the table's own name
+        let name = readLenencSpan(body, mut at)?;
+        let _ = readLenencSpan(body, mut at)?; // the column's own name
+        let fixed = readLenenc(body, mut at)?;
+        if (fixed < 12 || body.length - at < 12) {
+            return Err(MySqlError.Protocol);
+        }
+        let nameBytes = body[name.at..name.at + name.length];
+        let tableBytes = body[table.at..table.at + table.length];
+        if (StringView.fromUtf8(nameBytes) == null || StringView.fromUtf8(tableBytes) == null) {
+            return Err(MySqlError.Protocol);
+        }
+        let nameAt = this.names.length;
+        allocated(this.names.extend(nameBytes))?;
+        let tableAt = this.names.length;
+        allocated(this.names.extend(tableBytes))?;
+        return allocated(this.columns.push(MySqlColumn {
+            nameAt: nameAt,
+            nameLength: name.length,
+            tableAt: tableAt,
+            tableLength: table.length,
+            charset: body.readLE<u16>(at),
+            length: body.readLE<u32>(at + 2),
+            kind: body[at + 6],
+            flags: body.readLE<u16>(at + 7),
+            decimals: body[at + 9],
+        }));
+    }
+
+    /// Takes a text row (Protocol::TextResultsetRow): a length-encoded string, or 0xFB for NULL, per column.
+    fn addTextRow(borrow mut this, body: Slice<u8>) -> Result<void, MySqlError> {
+        let base = this.data.length;
+        allocated(this.data.extend(body))?;
+        allocated(this.cells.reserve(this.columns.length))?;
+        var at: usize = 0;
+        for (c in 0..this.columns.length) {
+            if (at < body.length && body[at] == 0xFB) {
+                at += 1;
+                allocated(this.cells.push(MySqlCell { at: 0, length: 0, isNull: true }))?;
+            } else {
+                let span = readLenencSpan(body, mut at)?;
+                allocated(this.cells.push(MySqlCell {
+                    at: base + span.at,
+                    length: truncate<u32>(span.length),
+                    isNull: false,
+                }))?;
+            }
+        }
+        if (at != body.length) {
+            return Err(MySqlError.Protocol);
+        }
+        this.rows += 1;
+        return Ok();
+    }
+
+    /// Takes a binary row (Protocol::BinaryResultsetRow): 0x00, a NULL bitmap offset by 2 bits, then each value
+    /// that is not NULL in its column type's encoding.
+    fn addBinaryRow(borrow mut this, body: Slice<u8>) -> Result<void, MySqlError> {
+        let n = this.columns.length;
+        let bitmap = (n + 7 + 2) / 8;
+        if (body.length < 1 + bitmap || body[0] != 0) {
+            return Err(MySqlError.Protocol);
+        }
+        let base = this.data.length;
+        allocated(this.data.extend(body))?;
+        allocated(this.cells.reserve(n))?;
+        var at = 1 + bitmap;
+        for (c in 0..n) {
+            let bit = c + 2;
+            if (body[1 + bit / 8] & truncate<u8>(1u32 << truncate<u32>(bit % 8)) != 0) {
+                allocated(this.cells.push(MySqlCell { at: 0, length: 0, isNull: true }))?;
+                continue;
+            }
+            let kind = this.columns[c].kind;
+            var start = at;
+            var length: usize = 0;
+            let width = fixedWidth(kind);
+            if (width > 0) {
+                length = width;
+            } else if (kind == TYPE_NULL) {
+                length = 0;
+            } else if (kind == TYPE_DATE || kind == TYPE_DATETIME || kind == TYPE_TIMESTAMP || kind == TYPE_TIME ||
+                kind == TYPE_NEWDATE) {
+                if (at >= body.length) {
+                    return Err(MySqlError.Protocol);
+                }
+                length = body[at] as usize;
+                start = at + 1;
+            } else {
+                let span = readLenencSpan(body, mut at)?;
+                start = span.at;
+                length = span.length;
+                at = start;
+            }
+            if (start > body.length || length > body.length - start) {
+                return Err(MySqlError.Protocol);
+            }
+            allocated(this.cells.push(MySqlCell { at: base + start, length: truncate<u32>(length), isNull: false }))?;
+            at = start + length;
+        }
+        if (at != body.length) {
+            return Err(MySqlError.Protocol);
+        }
+        this.rows += 1;
+        return Ok();
+    }
+}
+
+/// The width of a binary value of a fixed-width type, or 0 for the others.
+fn fixedWidth(kind: u8) -> usize {
+    if (kind == TYPE_TINY) {
+        return 1;
+    }
+    if (kind == TYPE_SHORT || kind == TYPE_YEAR) {
+        return 2;
+    }
+    if (kind == TYPE_LONG || kind == TYPE_INT24 || kind == TYPE_FLOAT) {
+        return 4;
+    }
+    if (kind == TYPE_LONGLONG || kind == TYPE_DOUBLE) {
+        return 8;
+    }
+    return 0;
+}
+
+/// Whether a binary row holds the type as a length-encoded string: everything but the numbers, dates and times.
+fn isStringType(kind: u8) -> bool =>
+    fixedWidth(kind) == 0 && kind != TYPE_NULL && kind != TYPE_DATE && kind != TYPE_DATETIME &&
+        kind != TYPE_TIMESTAMP && kind != TYPE_TIME && kind != TYPE_NEWDATE && kind != TYPE_BIT;
+
+/// A BIT value's bytes, big-endian, as a number; null past 64 bits.
+fn bitValue(bytes: Slice<u8>) -> u64? {
+    if (bytes.length > 8) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (b in bytes) {
+        n = (n << 8) | (b as u64);
+    }
+    return n;
+}

@@ -205,7 +205,8 @@ public struct MySqlConnection {
     }
 
     /// Starts a command: the statements waiting to be closed first, each its own command with no reply, then the
-    /// command's first byte in the payload. The server's reply is numbered from 1.
+    /// command's first byte in the payload. The server's reply is numbered after the command's last packet: 1, or
+    /// more for a command split into several.
     fn command(borrow mut this, kind: u8) -> Result<void, MySqlError> {
         if (this.busy) {
             return Err(MySqlError.Broken);
@@ -224,13 +225,13 @@ public struct MySqlConnection {
         }
         this.payload.clear();
         this.sequence = 0;
-        this.reader.expect(1);
         return allocated(this.payload.pushLE(kind));
     }
 
     /// Frames the command started by `command` and sends it; the connection is busy until its reply is read.
     async fn dispatch(borrow mut this) -> Result<void, MySqlError> {
         this.frame()?;
+        this.reader.expect(this.sequence);
         this.busy = true;
         return await this.send();
     }

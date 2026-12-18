@@ -308,16 +308,36 @@ public struct MySqlRows {
             }
             return Ok(true);
         }
+        // Dates and times with as many fractional digits as the column has, as the text protocol writes them.
+        let decimals = this.columns[c].decimals;
         if (kind == TYPE_DATETIME || kind == TYPE_TIMESTAMP) {
             match (readBinaryDateTime(bytes)) {
-                Some(d) => { d.write(out)?; }
+                Some(d) => {
+                    if (decimals > 6) {
+                        d.write(out)?;
+                    } else {
+                        var whole = d;
+                        whole.microsecond = 0;
+                        whole.write(out)?;
+                        appendFraction(out, d.microsecond, decimals)?;
+                    }
+                }
                 null => {}
             }
             return Ok(true);
         }
         if (kind == TYPE_TIME) {
             match (readBinaryTime(bytes)) {
-                Some(t) => { t.write(out)?; }
+                Some(t) => {
+                    if (decimals > 6) {
+                        t.write(out)?;
+                    } else {
+                        var whole = t;
+                        whole.microseconds = 0;
+                        whole.write(out)?;
+                        appendFraction(out, t.microseconds, decimals)?;
+                    }
+                }
                 null => {}
             }
             return Ok(true);
@@ -476,6 +496,21 @@ public struct MySqlRows {
         this.rows += 1;
         return Ok();
     }
+}
+
+/// Appends `.` and the first `decimals` digits of `micros` (as six digits), or nothing for 0 decimals.
+fn appendFraction(out: borrow mut String, micros: u32, decimals: u8) -> Result<void, AllocError> {
+    if (decimals == 0) {
+        return Ok();
+    }
+    out.append(".")?;
+    var scale: u32 = 100000;
+    for (i in 0..decimals) {
+        let digit = micros / scale % 10;
+        out.appendChar('0' as u32 + digit)?;
+        scale = scale / 10;
+    }
+    return Ok();
 }
 
 /// The width of a binary value of a fixed-width type, or 0 for the others.

@@ -391,7 +391,8 @@ fn decodesBinaryRows() -> Result<void, TestFailure> {
     for (i in 0..kinds.length) {
         let flags: u16 = if (i == 4) FLAG_UNSIGNED else 0;
         let charset: u16 = if (kinds[i] == TYPE_VAR_STRING || kinds[i] == TYPE_JSON) 45 else CHARSET_BINARY;
-        rows.addColumn(columnDef(names[i], kinds[i], flags, charset, 0).view())!;
+        let decimals: u8 = if (kinds[i] == TYPE_DATETIME || kinds[i] == TYPE_TIME) 6 else 0;
+        rows.addColumn(columnDef(names[i], kinds[i], flags, charset, decimals).view())!;
     }
     // 16 columns: a bitmap of (16 + 2 + 7) / 8 = 3 bytes; column 13 (bit 15) is NULL.
     var row = Vector<u8>.create();
@@ -458,6 +459,23 @@ fn decodesBinaryRows() -> Result<void, TestFailure> {
     }
     // A cut-off row is a protocol error.
     Check.isTrue(rows.addBinaryRow(row[0..row.length - 1]).isErr(), "short row")?;
+    // A DATETIME(3) and a TIME(0) as the text protocol writes them: as many fractional digits as the column has.
+    var narrow = MySqlRows.create();
+    narrow.setBinary(true);
+    narrow.addColumn(columnDef("at", TYPE_DATETIME, 0, CHARSET_BINARY, 3).view())!;
+    narrow.addColumn(columnDef("t", TYPE_TIME, 0, CHARSET_BINARY, 0).view())!;
+    var short = Vector<u8>.create();
+    short.push(0)!;
+    short.push(0)!;
+    putBinaryDateTime(mut short, MySqlDateTime.create(2024, 1, 2, 3, 4, 5, 500000))!;
+    putBinaryTime(mut short, MySqlTime.create(7, 8, 9, 0))!;
+    narrow.addBinaryRow(short.view())!;
+    var text = String.create();
+    let _ = narrow.appendText(0, 0, mut text)!;
+    Check.equalText("2024-01-02 03:04:05.500", text.view())?;
+    text.clear();
+    let _ = narrow.appendText(0, 1, mut text)!;
+    Check.equalText("07:08:09", text.view())?;
     Check.isTrue(rows.addBinaryRow([1u8, 0, 0, 0][..]).isErr(), "bad header")?;
     return Ok();
 }

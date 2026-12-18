@@ -476,3 +476,37 @@ fn refusedLogin() -> Result<void, TestFailure> {
     Check.equalText("", outcome.failure.view())?;
     return Check.equalU64(1045, outcome.code as u64);
 }
+
+async fn silentServer(log: borrow mut String) -> Result<void, MySqlError> {
+    // A listener that never accepts: the kernel completes the TCP handshake, and no greeting ever comes.
+    let listener = match (AsyncTcpListener.bind("127.0.0.1", 0)) {
+        Ok(l) => l,
+        Err(_) => { return Err(MySqlError.Config); }
+    };
+    var config = scripted();
+    let Ok(port) = listener.port() else {
+        return Err(MySqlError.Config);
+    };
+    config.setPort(port);
+    config.connectTimeout(200);
+    let started = Clock.unixMillis();
+    match (await MySqlConnection.connect(config)) {
+        Err(MySqlError.Timeout) => {}
+        _ => { log.append("no timeout")!; }
+    }
+    let waited = Clock.unixMillis() - started;
+    if (waited < 150 || waited > 5000) {
+        log.append("the wait was not the timeout's")!;
+    }
+    return Ok();
+}
+
+@test
+fn connectGivesUpAfterItsTimeout() -> Result<void, TestFailure> {
+    var log = String.create();
+    match (Async.run(silentServer(mut log))) {
+        Ok() => {}
+        Err(_) => { return Check.fail("no listener"); }
+    }
+    return Check.equalText("", log.view());
+}

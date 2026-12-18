@@ -1,0 +1,790 @@
+// Tests against a real server, set up by tests/setup-mariadb.sh: MariaDB on 127.0.0.1:$MYSQL_TEST_PORT with TLS (a
+// test CA, whose certificate is $MYSQL_TEST_CA) and the users `cee` (mysql_native_password), `nopw` (no password),
+// `tlsonly` (REQUIRE SSL) and `eduser` (ed25519). Without MYSQL_TEST_PORT they pass without running, so
+// `ceesafec test` works on a machine with no server.
+//
+// Each scenario is an async fn run with `Async.run(...)`; it notes what went wrong in a log, which must stay empty.
+
+import ceetls_tls.TlsConfig;
+
+/// A whole file. Test setup, so failure stops the test.
+fn readFile(path: StringView) -> Vector<u8> {
+    var file = File.open(path)!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        out.extend(buffer[0..n])!;
+    }
+    return out;
+}
+
+/// The test server's port, or `null` to skip.
+fn testPort() -> u16? {
+    let text = Environment.variable("MYSQL_TEST_PORT")?;
+    return text.parseInt<u16>();
+}
+
+fn configFor(port: u16, user: StringView, password: StringView, mode: SslMode) -> MySqlConfig {
+    var config = MySqlConfig.create("127.0.0.1", user, password, "ceetest")!;
+    config.setPort(port);
+    config.sslMode(mode)!;
+    return config;
+}
+
+fn mainConfig(port: u16) -> MySqlConfig => configFor(port, "cee", "cee_test_pw", SslMode.Disable);
+
+fn allocated2(outcome: Result<bool, AllocError>) -> Result<bool, MySqlError> {
+    match (outcome) {
+        Ok(b) => { return Ok(b); }
+        Err(_) => { return Err(MySqlError.OutOfMemory); }
+    }
+}
+
+/// Notes `what` in the log unless `ok`.
+fn expect(log: borrow mut String, ok: bool, what: StringView) {
+    if (!ok) {
+        log.append(what)!;
+        log.append("; ")!;
+    }
+}
+
+/// Notes that `outcome` should have been a server error `code` with SQL state `state`.
+fn expectServerError<T>(log: borrow mut String, outcome: Result<T, MySqlError>, code: u16, state: StringView, what: StringView) {
+    match (outcome) {
+        Ok(_) => { expect(mut log, false, what); }
+        Err(MySqlError.Server(e)) => { expect(mut log, e.code() == code && e.sqlState() == state, what); }
+        Err(_) => { expect(mut log, false, what); }
+    }
+}
+
+/// The test's verdict: the scenario ran to its end, and logged nothing.
+fn verdict(outcome: Result<void, MySqlError>, log: borrow String) -> Result<void, TestFailure> {
+    match (outcome) {
+        Ok() => {}
+        Err(e) => {
+            var text = String.create();
+            MySqlErrors.write(e, mut text)!;
+            text.append(" after: ")!;
+            text.append(log.view())!;
+            return Check.fail(text.view());
+        }
+    }
+    return Check.equalText("", log.view());
+}
+
+// ── Authentication and TLS ───────────────────────────────────────────────────────────────────────────────────
+
+/// Connects with `config` and gives `CURRENT_USER()` and whether the session is in TLS.
+async fn whoAmI(config: borrow MySqlConfig, who: borrow mut String, secure: borrow mut bool) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(config)?;
+    let rows = await connection.simpleQuery("SELECT CURRENT_USER()")?;
+    who.clear();
+    allocated(who.append(rows.text(0, 0) ?? ""))?;
+    secure = connection.isTls();
+    await connection.close()?;
+    return Ok();
+}
+
+async fn attempt(config: borrow MySqlConfig) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(config)?;
+    await connection.close()?;
+    return Ok();
+}
+
+async fn loginScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var who = String.create();
+    var secure = false;
+    let native = mainConfig(port);
+    await whoAmI(native, mut who, mut secure)?;
+    expect(mut log, who.view() == "cee@127.0.0.1" && !secure, "mysql_native_password, plain");
+    let preferred = configFor(port, "cee", "cee_test_pw", SslMode.Prefer);
+    await whoAmI(preferred, mut who, mut secure)?;
+    expect(mut log, who.view() == "cee@127.0.0.1" && secure, "PREFERRED takes TLS when the server offers it");
+    let empty = configFor(port, "nopw", "", SslMode.Disable);
+    await whoAmI(empty, mut who, mut secure)?;
+    expect(mut log, who.view() == "nopw@127.0.0.1", "no password");
+    let required = configFor(port, "tlsonly", "tls_pw", SslMode.Require);
+    await whoAmI(required, mut who, mut secure)?;
+    expect(mut log, who.view() == "tlsonly@127.0.0.1" && secure, "REQUIRE SSL over TLS");
+    let url = MySqlConfig.parse("mysql://cee:cee_test_pw@127.0.0.1/ceetest?ssl-mode=REQUIRED")?;
+    var fromUrl = url;
+    fromUrl.setPort(port);
+    await whoAmI(fromUrl, mut who, mut secure)?;
+    expect(mut log, who.view() == "cee@127.0.0.1" && secure, "from a URL");
+    return Ok();
+}
+
+@test
+fn logsInEveryWay() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(loginScenario(port, mut log)), log);
+}
+
+async fn refusalScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    let wrong = configFor(port, "cee", "wrong", SslMode.Disable);
+    expectServerError(mut log, await attempt(wrong), 1045, "28000", "a wrong password");
+    let plain = configFor(port, "tlsonly", "tls_pw", SslMode.Disable);
+    expectServerError(mut log, await attempt(plain), 1045, "28000", "REQUIRE SSL without TLS");
+    let ed = configFor(port, "eduser", "ed_pw", SslMode.Disable);
+    match (await attempt(ed)) {
+        Err(MySqlError.UnsupportedAuthentication) => {}
+        _ => { expect(mut log, false, "client_ed25519 should be unsupported"); }
+    }
+    // VERIFY_IDENTITY with the system roots: the test CA is not among them.
+    let untrusted = configFor(port, "cee", "cee_test_pw", SslMode.VerifyFull);
+    match (await attempt(untrusted)) {
+        Err(MySqlError.Tls(_)) => {}
+        _ => { expect(mut log, false, "an untrusted certificate was accepted"); }
+    }
+    let unknown = configFor(port, "nobody", "x", SslMode.Disable);
+    // MariaDB says 1698 for a user it does not know, MySQL 1045.
+    expectServerError(mut log, await attempt(unknown), 1698, "28000", "an unknown user");
+    var noDatabase = mainConfig(port);
+    noDatabase.setDatabase("no_such_db")?;
+    expectServerError(mut log, await attempt(noDatabase), 1044, "42000", "a database the user may not use");
+    return Ok();
+}
+
+@test
+fn refusesWhatItShould() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(refusalScenario(port, mut log)), log);
+}
+
+async fn verifiedScenario(port: u16, ca: Slice<u8>, log: borrow mut String) -> Result<void, MySqlError> {
+    var who = String.create();
+    var secure = false;
+    // VERIFY_IDENTITY by name (localhost may resolve to ::1 first, where nothing listens); VERIFY_CA by address.
+    for (mode in [SslMode.VerifyFull, SslMode.VerifyCa]) {
+        var trusted = match (TlsConfig.clientWithoutRoots()) {
+            Ok(t) => t,
+            Err(e) => { return Err(MySqlError.Tls(e)); }
+        };
+        match (trusted.trustPem(ca)) {
+            Ok() => {}
+            Err(e) => { return Err(MySqlError.Tls(e)); }
+        }
+        let host = match (mode) {
+            SslMode.VerifyFull => "localhost",
+            _ => "127.0.0.1",
+        };
+        var config = MySqlConfig.create(host, "tlsonly", "tls_pw", "ceetest")?;
+        config.setPort(port);
+        config.useTls(mode, trusted);
+        await whoAmI(config, mut who, mut secure)?;
+        expect(mut log, who.view() == "tlsonly@127.0.0.1" && secure, "verified TLS");
+    }
+    return Ok();
+}
+
+@test
+fn verifiesTheServer() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    let path = Environment.variable("MYSQL_TEST_CA") ?? { return Ok(); };
+    let ca = readFile(path);
+    var log = String.create();
+    return verdict(Async.run(verifiedScenario(port, ca.view(), mut log)), log);
+}
+
+// ── Values ───────────────────────────────────────────────────────────────────────────────────────────────────
+
+const TYPES_TABLE: StringView = """
+    CREATE TEMPORARY TABLE types (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        ti TINYINT, si SMALLINT, mi MEDIUMINT, i INT, bi BIGINT, ubi BIGINT UNSIGNED,
+        f FLOAT, d DOUBLE, amount DECIMAL(40, 10), vc VARCHAR(100), bl BLOB,
+        dt DATE, tm TIME(6), dtm DATETIME(6), ts TIMESTAMP(6) NULL, js JSON, yr YEAR, bt BIT(10),
+        en ENUM('a', 'b'), n INT NULL
+    )
+    """;
+
+const TYPES_COLUMNS: StringView = "ti, si, mi, i, bi, ubi, f, d, amount, vc, bl, dt, tm, dtm, ts, js, yr, bt, en, n";
+
+fn typeParams() -> Result<MySqlParams, MySqlError> {
+    var p = MySqlParams.create();
+    p.int64(-128)?;
+    p.int64(-32768)?;
+    p.int64(-8388608)?;
+    p.int32(-2147483648)?;
+    p.int64(-9223372036854775807 - 1)?;
+    p.uint64(18446744073709551615)?;
+    p.float32(1.5)?;
+    p.float64(-2.25e300)?;
+    p.decimal("123456789012345678901234567890.0123456789")?;
+    p.text("héllo ☃")?;
+    let blob = [0u8, 1, 2, 255];
+    p.bytes(blob[..])?;
+    p.date(MySqlDateTime.date(2024, 2, 29))?;
+    var time = MySqlTime.create(12, 34, 56, 789012);
+    time.negative = true;
+    p.time(time)?;
+    p.dateTime(MySqlDateTime.create(1999, 12, 31, 23, 59, 59, 999999))?;
+    p.timestamp(MySqlDateTime.create(2020, 6, 15, 12, 0, 0, 250000))?;
+    p.json("{\"k\": [1, 2]}")?;
+    p.int64(2155)?;
+    p.uint64(683)?;
+    p.text("b")?;
+    p.sqlNull()?;
+    return Ok(p);
+}
+
+/// Checks the row `typeParams` stored, read back in either protocol.
+fn checkTypes(rows: borrow MySqlRows, log: borrow mut String) {
+    expect(mut log, rows.rowCount() == 1 && rows.columnCount() == 20, "one row of 20");
+    expect(mut log, rows.int64(0, 0) == Some(-128), "TINYINT");
+    expect(mut log, rows.int64Named(0, "SI") == Some(-32768), "SMALLINT, by name in any case");
+    expect(mut log, rows.int32(0, 2) == Some(-8388608), "MEDIUMINT");
+    expect(mut log, rows.int32(0, 3) == Some(-2147483648), "INT");
+    expect(mut log, rows.int64(0, 4) == Some(-9223372036854775807 - 1), "BIGINT");
+    expect(mut log, rows.uint64(0, 5) == Some(18446744073709551615), "BIGINT UNSIGNED");
+    expect(mut log, rows.int64(0, 5).isNull(), "BIGINT UNSIGNED's max is no i64");
+    expect(mut log, rows.isUnsigned(5) && !rows.isUnsigned(4), "the unsigned flag");
+    expect(mut log, rows.float64(0, 6) == Some(1.5), "FLOAT");
+    expect(mut log, rows.float64(0, 7) == Some(-2.25e300), "DOUBLE");
+    expect(mut log, rows.decimal(0, 8) == Some("123456789012345678901234567890.0123456789"), "DECIMAL, exact");
+    expect(mut log, rows.text(0, 9) == Some("héllo ☃"), "VARCHAR in utf8mb4");
+    let blob = [0u8, 1, 2, 255];
+    let bytes = rows.bytes(0, 10) ?? [];
+    expect(mut log, bytes == blob[..] && rows.isBinary(10), "BLOB");
+    let day = rows.dateTime(0, 11) ?? MySqlDateTime.date(0, 0, 0);
+    expect(mut log, day.year == 2024 && day.month == 2 && day.day == 29, "DATE");
+    let time = rows.time(0, 12) ?? MySqlTime.create(0, 0, 0, 0);
+    expect(mut log, time.totalMicros() == 0 - ((12 * 3600 + 34 * 60 + 56) * 1000000 + 789012), "TIME(6)");
+    let at = rows.dateTimeNamed(0, "dtm") ?? MySqlDateTime.date(0, 0, 0);
+    expect(mut log, at.year == 1999 && at.second == 59 && at.microsecond == 999999, "DATETIME(6)");
+    let stamp = rows.dateTime(0, 14) ?? MySqlDateTime.date(0, 0, 0);
+    expect(mut log, stamp.year == 2020 && stamp.hour == 12 && stamp.microsecond == 250000, "TIMESTAMP(6)");
+    expect(mut log, rows.json(0, 15) == Some("{\"k\": [1, 2]}"), "JSON");
+    expect(mut log, rows.int64(0, 16) == Some(2155), "YEAR");
+    expect(mut log, rows.uint64(0, 17) == Some(683), "BIT(10)");
+    expect(mut log, rows.text(0, 18) == Some("b"), "ENUM");
+    expect(mut log, rows.isNull(0, 19) && rows.int64(0, 19).isNull() && rows.isNullNamed(0, "n") == Some(true), "NULL");
+    // The same text in either protocol.
+    let texts = [
+        "-128", "-32768", "-8388608", "-2147483648", "-9223372036854775808", "18446744073709551615", "1.5", "",
+        "123456789012345678901234567890.0123456789", "héllo ☃", "", "2024-02-29", "-12:34:56.789012",
+        "1999-12-31 23:59:59.999999", "2020-06-15 12:00:00.250000", "{\"k\": [1, 2]}", "2155", "", "b", "",
+    ];
+    for (c in 0..20) {
+        if (texts[c].length == 0) {
+            continue;
+        }
+        var out = String.create();
+        let _ = rows.appendText(0, c, mut out)!;
+        if (out.view() != texts[c]) {
+            log.append("text of column ")!;
+            log.append(rows.columnName(c))!;
+            log.append(": ")!;
+            log.append(out.view())!;
+            log.append("; ")!;
+        }
+    }
+}
+
+async fn typesScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    let _ = await connection.batch(TYPES_TABLE)?;
+    let params = typeParams()?;
+    var insert = String.create();
+    allocated(insert.format($"INSERT INTO types ({TYPES_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"))?;
+    let outcome = await connection.execute(insert.view(), params)?;
+    expect(mut log, outcome.affectedRows == 1 && outcome.lastInsertId == 1, "the insert's outcome");
+    expect(mut log, outcome.warnings == 0, "no warnings");
+    var select = String.create();
+    allocated(select.format($"SELECT {TYPES_COLUMNS} FROM types WHERE id = ?"))?;
+    var key = MySqlParams.create();
+    key.int32(1)?;
+    let binary = await connection.query(select.view(), key)?;
+    checkTypes(binary, mut log);
+    var plain = String.create();
+    allocated(plain.format($"SELECT {TYPES_COLUMNS} FROM types WHERE id = 1"))?;
+    let text = await connection.simpleQuery(plain.view())?;
+    checkTypes(text, mut log);
+    // Values read back as they went in, through parameters of every type in an expression.
+    let echo = await connection.query(
+        "SELECT ? AS a, ? AS b, ? AS c, ? AS d, ? AS e, ? AS f, ? AS g, ? AS h, ? AS i, ? AS j, ? AS k, ? AS l, ? AS m, ? AS n, ? AS o, ? AS p, ? AS q, ? AS r, ? AS s, ? AS t",
+        params,
+    )?;
+    expect(mut log, echo.int64(0, 4) == Some(-9223372036854775807 - 1), "echo BIGINT");
+    expect(mut log, echo.uint64(0, 5) == Some(18446744073709551615), "echo BIGINT UNSIGNED");
+    expect(mut log, echo.float64(0, 7) == Some(-2.25e300), "echo DOUBLE");
+    expect(mut log, echo.text(0, 9) == Some("héllo ☃"), "echo text");
+    expect(mut log, echo.isNull(0, 19), "echo NULL");
+    let echoed = echo.dateTime(0, 13) ?? MySqlDateTime.date(0, 0, 0);
+    expect(mut log, echoed.microsecond == 999999, "echo DATETIME");
+    // Fractional seconds as the column has them, in either protocol.
+    let fractions = "SELECT CAST('2024-01-02 03:04:05.5' AS DATETIME(3)), CAST('01:02:03' AS TIME(2)), CAST(NOW() AS DATETIME)";
+    let binaryFractions = await connection.query(fractions, MySqlParams.create())?;
+    let textFractions = await connection.simpleQuery(fractions)?;
+    for (c in 0..3) {
+        var fromBinary = String.create();
+        var fromText = String.create();
+        let _ = allocated2(binaryFractions.appendText(0, c, mut fromBinary))?;
+        let _ = allocated2(textFractions.appendText(0, c, mut fromText))?;
+        expect(mut log, fromBinary.view() == fromText.view(), "the same fraction in either protocol");
+    }
+    // A JSON parameter used as JSON.
+    var json = MySqlParams.create();
+    json.json("{\"name\": \"x\", \"n\": 3}")?;
+    let extracted = await connection.query("SELECT JSON_VALUE(?, '$.n') + 1", json)?;
+    expect(mut log, extracted.float64(0, 0) == Some(4.0), "JSON_VALUE of a parameter");
+    await connection.close()?;
+    return Ok();
+}
+
+@test
+fn valuesRoundTrip() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(typesScenario(port, mut log)), log);
+}
+
+async fn bigScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    let _ = await connection.batch("CREATE TEMPORARY TABLE big (id INT PRIMARY KEY, b LONGBLOB)")?;
+    // 17 MB, more than one packet's 16 MiB - 1 both ways.
+    var blob = Vector<u8>.create();
+    allocated(blob.resize(17000000, 0))?;
+    for (i in 0..blob.length) {
+        blob[i] = truncate<u8>(i * 31 + i / 1000);
+    }
+    var params = MySqlParams.create();
+    params.int32(1)?;
+    params.bytes(blob.view())?;
+    let _ = await connection.execute("INSERT INTO big VALUES (?, ?)", params)?;
+    var key = MySqlParams.create();
+    key.int32(1)?;
+    let rows = await connection.query("SELECT LENGTH(b), b FROM big WHERE id = ?", key)?;
+    expect(mut log, rows.int64(0, 0) == Some(17000000), "stored whole");
+    expect(mut log, (rows.bytes(0, 1) ?? []) == blob.view(), "read back whole (binary)");
+    let text = await connection.simpleQuery("SELECT REPEAT('x', 17000000)")?;
+    expect(mut log, (text.text(0, 0) ?? "").length == 17000000, "read back whole (text)");
+    let after = await connection.simpleQuery("SELECT 7")?;
+    expect(mut log, after.int64(0, 0) == Some(7), "in step afterwards");
+    await connection.close()?;
+    return Ok();
+}
+
+@test
+fn carriesValuesPast16MiB() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(bigScenario(port, mut log)), log);
+}
+
+// ── Outcomes and errors ──────────────────────────────────────────────────────────────────────────────────────
+
+async fn outcomeScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    let _ = await connection.batch(
+        "CREATE TEMPORARY TABLE counters (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(20) UNIQUE, hits INT NOT NULL DEFAULT 0)",
+    )?;
+    var two = MySqlParams.create();
+    two.text("a")?;
+    two.text("b")?;
+    let inserted = await connection.execute("INSERT INTO counters (name) VALUES (?), (?)", two)?;
+    expect(mut log, inserted.affectedRows == 2 && inserted.lastInsertId == 1, "a two-row insert: the first id");
+    expect(mut log, connection.affectedRows() == 2 && connection.lastInsertId() == 1, "the connection's last outcome");
+    var upsert = MySqlParams.create();
+    upsert.text("a")?;
+    let updated = await connection.execute(
+        "INSERT INTO counters (name, hits) VALUES (?, 1) ON DUPLICATE KEY UPDATE hits = hits + 1",
+        upsert,
+    )?;
+    expect(mut log, updated.affectedRows == 2, "ON DUPLICATE KEY UPDATE counts an update as 2");
+    upsert.clear();
+    upsert.text("c")?;
+    let added = await connection.execute(
+        "INSERT INTO counters (name, hits) VALUES (?, 1) ON DUPLICATE KEY UPDATE hits = hits + 1",
+        upsert,
+    )?;
+    expect(mut log, added.affectedRows == 1 && added.lastInsertId >= 3, "ON DUPLICATE KEY UPDATE inserting");
+    let same = await connection.batch("UPDATE counters SET hits = 1 WHERE name = 'c'")?;
+    expect(mut log, same.affectedRows == 0, "an update that changes nothing affects 0 rows");
+    let warned = await connection.simpleQuery("SELECT CAST('12abc' AS SIGNED)")?;
+    expect(mut log, warned.int64(0, 0) == Some(12) && warned.outcome().warnings == 1, "a warning counted");
+    await connection.close()?;
+    // With CLIENT_FOUND_ROWS, an update counts the rows it matched.
+    var config = mainConfig(port);
+    config.foundRows(true);
+    var found = await MySqlConnection.connect(config)?;
+    let _ = await found.batch("CREATE TEMPORARY TABLE t (x INT); INSERT INTO t VALUES (1)")?;
+    let matched = await found.batch("UPDATE t SET x = 1")?;
+    expect(mut log, matched.affectedRows == 1, "found rows");
+    await found.close()?;
+    return Ok();
+}
+
+@test
+fn reportsOutcomes() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(outcomeScenario(port, mut log)), log);
+}
+
+async fn errorScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    expectServerError(mut log, await connection.simpleQuery("SELEC 1"), 1064, "42000", "a syntax error");
+    let none = MySqlParams.create();
+    expectServerError(mut log, await connection.query("SELECT * FROM no_such_table", none), 1146, "42S02", "no table");
+    let _ = await connection.batch("CREATE TEMPORARY TABLE u (k INT PRIMARY KEY)")?;
+    var key = MySqlParams.create();
+    key.int32(1)?;
+    let _ = await connection.execute("INSERT INTO u VALUES (?)", key)?;
+    match (await connection.execute("INSERT INTO u VALUES (?)", key)) {
+        Err(MySqlError.Server(e)) => { expect(mut log, e.isDuplicateKey() && e.sqlState() == "23000", "duplicate"); }
+        _ => { expect(mut log, false, "a duplicate key was accepted"); }
+    }
+    // Too few values for the placeholders is refused before anything is sent.
+    match (await connection.query("SELECT ?, ?", key)) {
+        Err(MySqlError.Parameters) => {}
+        _ => { expect(mut log, false, "two placeholders, one value"); }
+    }
+    // The connection is in step after every error.
+    expect(mut log, connection.isReady(), "ready after errors");
+    await connection.ping()?;
+    let rows = await connection.query("SELECT ? * 2", key)?;
+    expect(mut log, rows.int64(0, 0) == Some(2), "usable after errors");
+    await connection.close()?;
+    return Ok();
+}
+
+@test
+fn reportsServerErrors() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(errorScenario(port, mut log)), log);
+}
+
+// ── Several result sets ──────────────────────────────────────────────────────────────────────────────────────
+
+const PROCEDURE: StringView = """
+    CREATE OR REPLACE PROCEDURE two_sets(IN n INT)
+    BEGIN
+        SELECT n AS first;
+        SELECT n * 2 AS second, 'z' AS third;
+    END
+    """;
+
+async fn setsScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    let sets = await connection.simpleQueryAll("SELECT 1 AS a; SELECT 'x' AS b, 'y' AS c UNION ALL SELECT 'v', 'w'; DO 1")?;
+    expect(mut log, sets.length == 3, "three statements, three results");
+    if (sets.length == 3) {
+        expect(mut log, sets[0].int64Named(0, "a") == Some(1), "the first");
+        expect(mut log, sets[1].rowCount() == 2 && sets[1].textNamed(1, "c") == Some("w"), "the second");
+        expect(mut log, sets[2].columnCount() == 0, "the third has no rows");
+    }
+    // A failing statement ends the run, and the connection is in step after it.
+    expectServerError(mut log, await connection.simpleQueryAll("SELECT 1; SELEC 2; SELECT 3"), 1064, "42000", "mid-run");
+    let one = await connection.simpleQuery("SELECT 1; SELECT 2")?;
+    expect(mut log, one.int64(0, 0) == Some(1), "simpleQuery keeps the first set");
+    let after = await connection.simpleQuery("SELECT 3")?;
+    expect(mut log, after.int64(0, 0) == Some(3), "and reads past the rest");
+    // A procedure's result sets, through a prepared CALL and a text one.
+    let _ = await connection.batch(PROCEDURE)?;
+    var n = MySqlParams.create();
+    n.int32(21)?;
+    let called = await connection.queryAll("CALL two_sets(?)", n)?;
+    expect(mut log, called.length == 3, "a CALL: two sets and its outcome");
+    if (called.length == 3) {
+        expect(mut log, called[0].int64(0, 0) == Some(21), "CALL's first set");
+        expect(mut log, called[1].int64(0, 0) == Some(42) && called[1].text(0, 1) == Some("z"), "CALL's second set");
+        expect(mut log, called[2].columnCount() == 0, "CALL's outcome");
+    }
+    let first = await connection.query("CALL two_sets(?)", n)?;
+    expect(mut log, first.int64(0, 0) == Some(21) && connection.isReady(), "query keeps a CALL's first set");
+    let text = await connection.simpleQueryAll("CALL two_sets(5)")?;
+    expect(mut log, text.length == 3 && text[1].int64(0, 0) == Some(10), "a text CALL");
+    let _ = await connection.batch("DROP PROCEDURE two_sets")?;
+    await connection.close()?;
+    return Ok();
+}
+
+@test
+fn readsSeveralResultSets() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(setsScenario(port, mut log)), log);
+}
+
+// ── Transactions and the session ─────────────────────────────────────────────────────────────────────────────
+
+async fn balanceOf(connection: borrow mut MySqlConnection, id: i32) -> Result<i64, MySqlError> {
+    var key = MySqlParams.create();
+    key.int32(id)?;
+    let rows = await connection.query("SELECT balance FROM accounts WHERE id = ?", key)?;
+    return Ok(rows.int64(0, 0) ?? -1);
+}
+
+async fn transactionScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var a = await MySqlConnection.connect(mainConfig(port))?;
+    let _ = await a.batch(
+        "CREATE OR REPLACE TABLE accounts (id INT PRIMARY KEY, balance INT) ENGINE=InnoDB; INSERT INTO accounts VALUES (1, 100), (2, 50)",
+    )?;
+    await a.begin()?;
+    expect(mut log, a.inTransaction(), "in a transaction after begin");
+    let _ = await a.batch("UPDATE accounts SET balance = balance - 10 WHERE id = 1")?;
+    await a.rollback()?;
+    expect(mut log, !a.inTransaction(), "not after rollback");
+    expect(mut log, await balanceOf(mut a, 1)? == 100, "rolled back");
+    await a.begin()?;
+    let _ = await a.batch("UPDATE accounts SET balance = balance - 10 WHERE id = 1")?;
+    await a.commit()?;
+    expect(mut log, await balanceOf(mut a, 1)? == 90, "committed");
+    // A locking read holds the row: another session waiting for it gives up with 1205.
+    await a.begin()?;
+    var key = MySqlParams.create();
+    key.int32(1)?;
+    let locked = await a.query("SELECT balance FROM accounts WHERE id = ? FOR UPDATE", key)?;
+    expect(mut log, locked.int64(0, 0) == Some(90), "FOR UPDATE");
+    var b = await MySqlConnection.connect(mainConfig(port))?;
+    let _ = await b.batch("SET SESSION innodb_lock_wait_timeout = 1")?;
+    await b.begin()?;
+    match (await b.query("SELECT balance FROM accounts WHERE id = ? FOR UPDATE", key)) {
+        Err(MySqlError.Server(e)) => { expect(mut log, e.isLockFailure() && e.code() == 1205, "a lock wait timeout"); }
+        _ => { expect(mut log, false, "the row was not locked"); }
+    }
+    let skipped = await b.query("SELECT id FROM accounts ORDER BY id FOR UPDATE SKIP LOCKED", MySqlParams.create())?;
+    expect(mut log, skipped.rowCount() == 1 && skipped.int64(0, 0) == Some(2), "SKIP LOCKED");
+    await b.rollback()?;
+    await a.commit()?;
+    // A read-only transaction refuses writes.
+    await a.beginReadOnly()?;
+    expectServerError(mut log, await a.batch("UPDATE accounts SET balance = 0"), 1792, "25006", "read only");
+    await a.rollback()?;
+    let _ = await a.batch("DROP TABLE accounts")?;
+    await a.close()?;
+    await b.close()?;
+    return Ok();
+}
+
+@test
+fn runsTransactions() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(transactionScenario(port, mut log)), log);
+}
+
+async fn statusValue(connection: borrow mut MySqlConnection, name: StringView) -> Result<i64, MySqlError> {
+    var sql = String.create();
+    allocated(sql.format($"SHOW SESSION STATUS LIKE '{name}'"))?;
+    let rows = await connection.simpleQuery(sql.view())?;
+    return Ok(rows.int64(0, 1) ?? -1);
+}
+
+async fn sessionScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    expect(mut log, connection.isMariaDb() && connection.serverVersion().startsWith("10."), "the server's version");
+    let id = await connection.simpleQuery("SELECT CONNECTION_ID()")?;
+    expect(mut log, id.uint64(0, 0) == Some(connection.connectionId() as u64), "the connection id");
+    await connection.ping()?;
+    let _ = await connection.batch("SET @marker = 42")?;
+    var none = MySqlParams.create();
+    let _ = await connection.query("SELECT 1", none)?;
+    expect(mut log, connection.cachedStatements() == 1, "one statement cached");
+    await connection.reset()?;
+    let marker = await connection.simpleQuery("SELECT @marker")?;
+    expect(mut log, marker.isNull(0, 0), "COM_RESET_CONNECTION clears user variables");
+    expect(mut log, connection.cachedStatements() == 0, "and the statements");
+    let again = await connection.query("SELECT 1", none)?;
+    expect(mut log, again.int64(0, 0) == Some(1), "re-prepared after a reset");
+    await connection.selectDatabase("information_schema")?;
+    let database = await connection.simpleQuery("SELECT DATABASE()")?;
+    expect(mut log, database.text(0, 0) == Some("information_schema"), "COM_INIT_DB");
+    expectServerError(mut log, await connection.selectDatabase("mysql"), 1044, "42000", "a database not granted");
+    let charset = await connection.simpleQuery("SELECT @@character_set_client, @@character_set_results")?;
+    expect(mut log, charset.text(0, 0) == Some("utf8mb4") && charset.text(0, 1) == Some("utf8mb4"), "utf8mb4");
+    await connection.close()?;
+    // A collation chosen in the URL.
+    let url = MySqlConfig.parse("mysql://cee:cee_test_pw@127.0.0.1/ceetest?sslmode=disable&collation=utf8mb4_bin")?;
+    var config = url;
+    config.setPort(port);
+    var collated = await MySqlConnection.connect(config)?;
+    let collation = await collated.simpleQuery("SELECT @@collation_connection")?;
+    expect(mut log, collation.text(0, 0) == Some("utf8mb4_bin"), "the collation");
+    await collated.close()?;
+    return Ok();
+}
+
+@test
+fn managesTheSession() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(sessionScenario(port, mut log)), log);
+}
+
+async fn cacheScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var config = mainConfig(port);
+    config.statementCache(2);
+    var connection = await MySqlConnection.connect(config)?;
+    var p = MySqlParams.create();
+    p.int32(5)?;
+    for (sql in ["SELECT ? + 0", "SELECT ? + 1", "SELECT ? + 2", "SELECT ? + 0"]) {
+        let rows = await connection.query(sql, p)?;
+        expect(mut log, rows.int64(0, 0).isSome(), sql);
+    }
+    expect(mut log, connection.cachedStatements() == 2, "at most two kept");
+    expect(mut log, await statusValue(mut connection, "Com_stmt_close")? >= 2, "the evicted ones closed");
+    expect(mut log, await statusValue(mut connection, "Com_stmt_prepare")? == 4, "one prepare each, the evicted again");
+    await connection.close()?;
+    // With no cache, each statement is closed after it runs.
+    var uncached = mainConfig(port);
+    uncached.statementCache(0);
+    var once = await MySqlConnection.connect(uncached)?;
+    for (i in 0..3) {
+        let _ = await once.query("SELECT ? + 0", p)?;
+    }
+    expect(mut log, once.cachedStatements() == 0, "none kept");
+    expect(mut log, await statusValue(mut once, "Com_stmt_close")? == 3, "each closed");
+    await once.close()?;
+    return Ok();
+}
+
+@test
+fn cachesStatements() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(cacheScenario(port, mut log)), log);
+}
+
+async fn cancelScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var connection = await MySqlConnection.connect(mainConfig(port))?;
+    let slow: Result<MySqlRows, MySqlError> = await Async.timeout(
+        100,
+        MySqlError.Timeout,
+        async () => await connection.simpleQuery("SELECT SLEEP(3)"),
+    );
+    match (slow) {
+        Err(MySqlError.Timeout) => {}
+        _ => { expect(mut log, false, "the timeout did not fire"); }
+    }
+    expect(mut log, !connection.isReady(), "not ready after a cancelled query");
+    match (await connection.simpleQuery("SELECT 1")) {
+        Err(MySqlError.Broken) => {}
+        _ => { expect(mut log, false, "a cancelled connection must say it is broken"); }
+    }
+    return Ok();
+}
+
+@test
+fn cancellationBreaksTheConnection() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(cancelScenario(port, mut log)), log);
+}
+
+// ── The pool ─────────────────────────────────────────────────────────────────────────────────────────────────
+
+async fn leaseId(pool: borrow MySqlPool) -> Result<u32, MySqlError> {
+    var lease = await pool.acquire()?;
+    return Ok(lease.connection().connectionId());
+}
+
+async fn poolScenario(port: u16, log: borrow mut String) -> Result<void, MySqlError> {
+    var pool = MySqlPool.create(mainConfig(port), 2)?;
+    let first = await leaseId(pool)?;
+    expect(mut log, await leaseId(pool)? == first, "a returned connection is reused");
+    {
+        var lease = await pool.acquire()?;
+        await lease.connection().begin()?;
+    } // dropped in a transaction: not reused
+    let second = await leaseId(pool)?;
+    expect(mut log, second != first, "a connection left in a transaction is dropped");
+    {
+        var lease = await pool.acquire()?;
+        lease.discard();
+    }
+    let third = await leaseId(pool)?;
+    expect(mut log, third != second, "a discarded connection is dropped");
+    {
+        var a = await pool.acquire()?;
+        var b = await pool.acquire()?;
+        expect(mut log, a.connection().connectionId() != b.connection().connectionId(), "two at once");
+        let waited: Result<u32, MySqlError> = await Async.timeout(50, MySqlError.Timeout, async () => await leaseId(pool));
+        match (waited) {
+            Err(MySqlError.Timeout) => {}
+            _ => { expect(mut log, false, "a third lease from a pool of two"); }
+        }
+    }
+    // With resetSessions, a reused connection comes back reset.
+    pool.resetSessions(true);
+    {
+        var lease = await pool.acquire()?;
+        let _ = await lease.connection().batch("SET @left = 1")?;
+    }
+    var lease = await pool.acquire()?;
+    let left = await lease.connection().simpleQuery("SELECT @left")?;
+    expect(mut log, left.isNull(0, 0), "reset on reuse");
+    return Ok();
+}
+
+@test
+fn poolReusesWhatIsReusable() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    var log = String.create();
+    return verdict(Async.run(poolScenario(port, mut log)), log);
+}
+
+@noncopy
+struct PoolLoad {
+    inUse: AtomicUSize;
+    peak: AtomicUSize;
+    done: AtomicUSize;
+}
+
+async fn poolWorker(pool: borrow MySqlPool, load: borrow PoolLoad) -> Result<void, MySqlError> {
+    for (i in 0..5) {
+        var lease = await pool.acquire()?;
+        let now = load.inUse.fetchAdd(1) + 1;
+        loop {
+            let peak = load.peak.load();
+            if (now <= peak) {
+                break;
+            }
+            match (load.peak.compareExchange(peak, now)) {
+                Ok(_) => { break; }
+                Err(_) => {}
+            }
+        }
+        var params = MySqlParams.create();
+        params.int32(truncate<i32>(i))?;
+        let _ = await lease.connection().execute("SELECT SLEEP(0.005), ?", params)?;
+        load.inUse.fetchSub(1);
+        load.done.fetchAdd(1);
+    }
+    return Ok();
+}
+
+async fn loadScenario(config: MySqlConfig, load: borrow PoolLoad) -> Result<void, MySqlError> {
+    let pool = MySqlPool.create(config, 3)?;
+    await Async.scope(MySqlError.OutOfMemory, (s) => {
+        for (k in 0..12) {
+            s.spawnSend(async () => await poolWorker(pool, load));
+        }
+    })?;
+    return Ok();
+}
+
+@test
+fn poolSharesAcrossWorkers() -> Result<void, TestFailure> {
+    let port = testPort() ?? { return Ok(); };
+    let load = PoolLoad { inUse: AtomicUSize.create(0), peak: AtomicUSize.create(0), done: AtomicUSize.create(0) };
+    match (Async.runWorkers(4, loadScenario(mainConfig(port), load))) {
+        Ok() => {}
+        Err(e) => {
+            var text = String.create();
+            MySqlErrors.write(e, mut text)!;
+            return Check.fail(text.view());
+        }
+    }
+    Check.isTrue(load.done.load() == 60, "every query ran")?;
+    Check.isTrue(load.peak.load() <= 3, "never more leases than the pool's size")?;
+    return Check.isTrue(load.peak.load() >= 2, "leases overlapped");
+}
